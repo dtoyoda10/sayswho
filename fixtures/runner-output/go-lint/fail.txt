@@ -1,0 +1,2 @@
+# acme
+./report.go:6:2: fmt.Printf format %d has arg name of wrong type string
