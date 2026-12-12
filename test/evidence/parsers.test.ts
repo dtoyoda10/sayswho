@@ -134,3 +134,73 @@ describe('parsers against documented samples (unverified runners)', () => {
     expect(genericFailure(['> acme-api@1.0.0 build', '> tsc -p .'])).toBeNull();
   });
 });
+
+describe('one command that prints several summaries', () => {
+  it.each([
+    ['vitest', ' Tests  2 failed | 1 passed (3)\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n', 'Tests  2 failed | 1 passed (3)', { passed: 4, failed: 2 }],
+    ['vitest', ' Test Files  1 failed (1)\n      Tests  2 passed (2)\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n', 'Tests  3 passed (3)', { passed: 5, failed: 0 }],
+    ['jest', 'Tests:       1 failed, 2 passed, 3 total\nTests:       3 passed, 3 total\n', 'Tests:       1 failed, 2 passed, 3 total', { passed: 5, failed: 1 }],
+    ['pytest', 'F..\n1 failed, 2 passed in 0.10s\n...\n3 passed in 0.05s\n', '1 failed, 2 passed in 0.10s', { passed: 5, failed: 1 }],
+    ['node-test', 'ℹ pass 1\nℹ fail 2\nℹ pass 3\nℹ fail 0\n', 'pass 4, fail 2', { passed: 4, failed: 2 }],
+    ['unittest', 'Ran 2 tests in 0.001s\n\nFAILED (failures=1)\nRan 3 tests in 0.001s\n\nOK\n', 'Ran 2 tests in 0.001s, FAILED (failures=1)', { passed: 4, failed: 1 }],
+    ['bun-test', ' 1 pass\n 2 fail\n 3 pass\n 0 fail\n', '4 pass, 2 fail', { passed: 4, failed: 2 }],
+    ['eslint', '✖ 2 problems (2 errors, 0 warnings)\n✖ 1 problem (0 errors, 1 warning)\n', '✖ 2 problems (2 errors, 0 warnings)', null],
+    ['ruff', 'Found 1 error.\nAll checks passed!\n', 'Found 1 error.', null],
+    ['mypy', 'Found 1 error in 1 file (checked 2 source files)\nSuccess: no issues found in 2 source files\n', 'Found 1 error in 1 file (checked 2 source files)', null],
+  ] as const)('%s fails when any summary reports a failure', (runner, output, summary, counts) => {
+    expect(parse(runner, output)).toEqual({ status: 'failed', basis: 'summary', summary, counts });
+  });
+
+  it('adds the counts of passing summaries', () => {
+    expect(parse('pytest', '3 passed in 0.05s\n2 passed in 0.01s\n')).toMatchObject({
+      status: 'passed',
+      summary: '2 passed in 0.01s',
+      counts: { passed: 5, failed: 0 },
+    });
+  });
+});
+
+describe('jest suites that fail to run', () => {
+  it('fails although every counted test passed', () => {
+    const output = 'Test Suites: 1 failed, 1 passed, 2 total\nTests:       3 passed, 3 total\nSnapshots:   0 total\n';
+    expect(parse('jest', output)).toEqual({
+      status: 'failed',
+      basis: 'summary',
+      summary: 'Test Suites: 1 failed, 1 passed, 2 total',
+      counts: { passed: 3, failed: 0 },
+    });
+  });
+});
+
+describe('ruff check --fix, captured from the real tool', () => {
+  it('passes when every error was fixed', () => {
+    expect(parse('ruff', fixture('ruff/fix-all'))).toMatchObject({
+      status: 'passed',
+      summary: 'Found 2 errors (2 fixed, 0 remaining).',
+    });
+  });
+
+  it('fails when errors remain', () => {
+    expect(parse('ruff', fixture('ruff/fix-some'))).toMatchObject({
+      status: 'failed',
+      summary: 'Found 3 errors (2 fixed, 1 remaining).',
+    });
+  });
+});
+
+describe('long padded lines', () => {
+  const padding = ' '.repeat(200_000);
+
+  it.each([
+    ['pytest', `${padding}x`],
+    ['pytest', `${padding}passed${'='.repeat(200_000)}`],
+    ['vitest', `Tests${padding}x`],
+    ['vitest', `Test Files${padding}x`],
+    ['jest', `Tests:${padding}x`],
+    ['jest', `Test Suites:${padding}x`],
+  ] as const)('%s reads a 200 KB line in linear time', (runner, line) => {
+    const started = performance.now();
+    expect(parse(runner, `${line}\n`)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+});

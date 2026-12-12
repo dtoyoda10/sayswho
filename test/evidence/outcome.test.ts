@@ -224,3 +224,67 @@ describe('real-world shape from the spec', () => {
     expect(result.unknownReason).toBe('output-truncated');
   });
 });
+
+describe('a passing summary against a recorded failure', () => {
+  const workspaces =
+    '> a@1.0.0 test\n> vitest run\n\n Test Files  1 failed (1)\n      Tests  2 failed | 1 passed (3)\n\n' +
+    'npm error Lifecycle script `test` failed with error:\nnpm error code 1\nnpm error workspace a@1.0.0\n\n' +
+    '> b@1.0.0 test\n> vitest run\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n';
+
+  it('reads the failing workspace, not the last summary', () => {
+    expect(only(run('npm test --workspaces', failing(1, workspaces)))).toMatchObject({
+      status: 'failed',
+      basis: 'summary',
+      summary: 'Tests  2 failed | 1 passed (3)',
+    });
+  });
+
+  it('reads the failing run of two runs joined by ";"', () => {
+    const output = 'F..\n1 failed, 2 passed in 0.10s\n...\n3 passed in 0.05s\n';
+    for (const assessment of assessRun(run('cd a && pytest -q; cd ../b && pytest -q', { output }))) {
+      expect(assessment).toMatchObject({ status: 'failed', summary: '1 failed, 2 passed in 0.10s' });
+    }
+  });
+
+  it('does not let a passing summary outweigh the tool exiting non-zero', () => {
+    expect(only(run('npx jest', failing(1, 'Tests:       3 passed, 3 total\n')))).toMatchObject({
+      status: 'unknown',
+      unknownReason: 'ambiguous-exit',
+      summary: 'Tests:       3 passed, 3 total',
+    });
+  });
+
+  it('does not let a passing summary outweigh a package manager failure line behind a pipe', () => {
+    const output = '      Tests  3 passed (3)\nnpm error code 1\n';
+    expect(only(run('npm test 2>&1 | tail -20', { output }))).toMatchObject({
+      status: 'unknown',
+      unknownReason: 'ambiguous-exit',
+    });
+  });
+
+  it('keeps a passing summary when another tool in the command explains the failure', () => {
+    const output = "      Tests  3 passed (3)\nsrc/a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+    const [tests, typecheck] = assessRun(run('npx vitest run && npx tsc --noEmit', failing(2, output)));
+    expect(tests).toMatchObject({ runner: 'vitest', status: 'passed' });
+    expect(typecheck).toMatchObject({ runner: 'tsc', status: 'failed' });
+  });
+});
+
+describe('a silent run behind tail or head', () => {
+  const banner = '\n> app@1.0.0 typecheck\n> tsc --noEmit\n';
+
+  it.each(['npm run typecheck 2>&1 | tail -5', 'npm run typecheck 2>&1 | tail -n 5', 'npm run typecheck 2>&1 | head -20'])(
+    '%s that let fewer lines through than its limit was not cut',
+    (command) => {
+      expect(only(run(command, { output: banner }))).toMatchObject({ status: 'unknown', unknownReason: 'status-masked' });
+    },
+  );
+
+  it.each([
+    ['npm run typecheck 2>&1 | tail -3', banner],
+    ['npm run typecheck 2>&1 | tail -5', 'a\nb\nc\nd\ne\n'],
+    ['npm run typecheck 2>&1 | grep -v warning | tail -5', banner],
+  ])('%s that may have dropped lines is reported as cut', (command, output) => {
+    expect(only(run(command, { output }))).toMatchObject({ status: 'unknown', unknownReason: 'output-truncated' });
+  });
+});

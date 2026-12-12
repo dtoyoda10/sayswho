@@ -42,6 +42,15 @@ function last(lines: readonly string[], pattern: RegExp): RegExpExecArray | null
   return null;
 }
 
+function all(lines: readonly string[], pattern: RegExp): RegExpExecArray[] {
+  const found: RegExpExecArray[] = [];
+  for (const line of lines) {
+    const match = pattern.exec(line);
+    if (match) found.push(match);
+  }
+  return found;
+}
+
 function first(lines: readonly string[], pattern: RegExp): RegExpExecArray | null {
   for (const line of lines) {
     const match = pattern.exec(line);
@@ -60,6 +69,41 @@ function tests(summary: string, passed: number, failed: number): ParsedResult {
   return { status, basis: 'summary', summary, counts: { passed, failed } };
 }
 
+interface Block {
+  line: string;
+  passed: number;
+  failed: number;
+}
+
+/**
+ * One command can print several summaries (`npm test --workspaces`, `cd a && pytest; cd ../b && pytest`).
+ * A failure in any of them is a failure of the run, whatever the last one says; the counts add up.
+ */
+function combine(blocks: readonly Block[]): ParsedResult | null {
+  const shown =
+    blocks.findLast((block) => block.failed > 0) ?? blocks.findLast((block) => block.passed > 0) ?? blocks.at(-1);
+  if (shown === undefined) return null;
+  const passed = blocks.reduce((sum, block) => sum + block.passed, 0);
+  const failed = blocks.reduce((sum, block) => sum + block.failed, 0);
+  return tests(clean(shown.line), passed, failed);
+}
+
+function counted(match: RegExpExecArray): Block {
+  return { line: match[0], passed: count(match[0], 'passed'), failed: count(match[0], 'failed') };
+}
+
+/** For tools that print one verdict line per run: failed when any run's line says so, else the last line. */
+function verdictLine(
+  lines: readonly string[],
+  pattern: RegExp,
+  isFailure: (match: RegExpExecArray) => boolean,
+): ParsedResult | null {
+  const found = all(lines, pattern);
+  const failure = found.findLast(isFailure);
+  const shown = failure ?? found.at(-1);
+  return shown === undefined ? null : plain(failure ? 'failed' : 'passed', shown[0]);
+}
+
 function plain(status: 'passed' | 'failed', summary: string, basis: StatusBasis = 'summary'): ParsedResult {
   return { status, basis, summary: clean(summary), counts: null };
 }
@@ -68,71 +112,104 @@ function wasCut(filters: readonly OutputFilter[]): boolean {
   return filters.some((filter) => filter === 'tail' || filter === 'head' || filter === 'grep');
 }
 
+// The gap and the body never overlap (`\s{2,}` then `\S`), so a long run of padding is read in one pass.
+const VITEST_TESTS = /^\s*Tests\s{2,}(?:\S.*)?\(\d+\)$/;
+const VITEST_FILES = /^\s*Test Files\s{2,}(?:\S.*)?\(\d+\)$/;
+
 const vitest: OutputParser = (lines) => {
-  const testsLine = last(lines, /^\s*Tests\s{2,}(.*)\((\d+)\)$/);
-  const filesLine = last(lines, /^\s*Test Files\s{2,}(.*)\((\d+)\)$/);
-  const errorsLine = last(lines, /^\s*Errors\s{2,}\d+ errors?/);
-  const passed = testsLine ? count(testsLine[0], 'passed') : 0;
-  const failed = testsLine ? count(testsLine[0], 'failed') : 0;
-  if (testsLine && failed > 0) return tests(clean(testsLine[0]), passed, failed);
-  const broken = filesLine && count(filesLine[0], 'failed') > 0 ? filesLine : errorsLine;
+  const blocks = all(lines, VITEST_TESTS).map(counted);
+  const result = combine(blocks);
+  if (result?.status === 'failed') return result;
+  const broken =
+    all(lines, VITEST_FILES).findLast((line) => count(line[0], 'failed') > 0) ??
+    last(lines, /^\s*Errors\s{2,}\d+ errors?/);
   if (broken) {
-    return { status: 'failed', basis: 'summary', summary: clean((testsLine ?? broken)[0]), counts: testsLine ? { passed, failed } : null };
+    return { status: 'failed', basis: 'summary', summary: clean(blocks.at(-1)?.line ?? broken[0]), counts: result?.counts ?? null };
   }
-  if (testsLine) return tests(clean(testsLine[0]), passed, failed);
+  if (result) return result;
   const none = last(lines, /^\s*No test files found\b.*/);
   return none ? tests(clean(none[0]), 0, 0) : null;
 };
 
+const JEST_TESTS = /^Tests:\s+(?:\S.*)?\b\d+ total$/;
+const JEST_SUITES = /^Test Suites:\s+(?:\S.*)?\b\d+ total$/;
+
 const jest: OutputParser = (lines) => {
-  const line = last(lines, /^Tests:\s+(.*)\b(\d+) total$/);
-  if (line) return tests(clean(line[0]), count(line[0], 'passed'), count(line[0], 'failed'));
+  const result = combine(all(lines, JEST_TESTS).map(counted));
+  if (result?.status === 'failed') return result;
+  // A file that cannot be loaded fails its suite, and its tests are missing from the `Tests:` line.
+  const broken = all(lines, JEST_SUITES).findLast((line) => count(line[0], 'failed') > 0);
+  if (broken) return { status: 'failed', basis: 'summary', summary: clean(broken[0]), counts: result?.counts ?? null };
+  if (result) return result;
   const none = last(lines, /^No tests found\b.*/);
   return none ? tests(clean(none[0]), 0, 0) : null;
 };
 
 const nodeTest: OutputParser = (lines) => {
-  const pass = last(lines, /^(?:ℹ|#) pass (\d+)$/);
-  const fail = last(lines, /^(?:ℹ|#) fail (\d+)$/);
-  const cancelled = last(lines, /^(?:ℹ|#) cancelled (\d+)$/);
-  const failed = Number(fail?.[1] ?? 0) + Number(cancelled?.[1] ?? 0);
-  const parts = [pass && `pass ${pass[1]}`, fail && `fail ${fail[1]}`, failed > Number(fail?.[1] ?? 0) && `cancelled ${cancelled?.[1]}`];
+  const total = (word: string): { seen: boolean; sum: number } => {
+    const found = all(lines, new RegExp(`^(?:ℹ|#) ${word} (\\d+)$`));
+    return { seen: found.length > 0, sum: found.reduce((sum, match) => sum + Number(match[1]), 0) };
+  };
+  const pass = total('pass');
+  const fail = total('fail');
+  const cancelled = total('cancelled');
+  const failed = fail.sum + cancelled.sum;
+  const parts = [
+    pass.seen && `pass ${pass.sum}`,
+    fail.seen && `fail ${fail.sum}`,
+    cancelled.sum > 0 && `cancelled ${cancelled.sum}`,
+  ];
   const summary = parts.filter((part) => typeof part === 'string').join(', ');
-  if (failed > 0) return { status: 'failed', basis: 'summary', summary, counts: { passed: pass ? Number(pass[1]) : null, failed } };
-  return pass && fail ? tests(summary, Number(pass[1]), 0) : null;
+  if (failed > 0) return { status: 'failed', basis: 'summary', summary, counts: { passed: pass.seen ? pass.sum : null, failed } };
+  return pass.seen && fail.seen ? tests(summary, pass.sum, 0) : null;
 };
 
+/** A line without its `=====` rules and padding, by index: a regex here would rescan a long run of padding. */
+function unruled(line: string): string {
+  const isPadding = (ch: string | undefined): boolean => ch === '=' || ch === ' ' || ch === '\t';
+  let start = 0;
+  let end = line.length;
+  while (start < end && isPadding(line[start])) start++;
+  while (end > start && isPadding(line[end - 1])) end--;
+  return line.slice(start, end);
+}
+
 const pytest: OutputParser = (lines) => {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const match = /^=*\s*(.+?) in [\d.]+s( \([\d:]+\))?\s*=*$/.exec(lines[i] as string);
-    if (!match) continue;
-    const body = match[1] as string;
-    const parts = body.split(', ');
-    const counted = parts.every((part) => /^\d+ [a-z]+$/.test(part));
-    if (!counted && body !== 'no tests ran') continue;
-    const failed = count(body, 'failed') + count(body, 'errors?');
-    return tests(clean(lines[i] as string), count(body, 'passed'), failed);
-  }
-  return null;
+  const blocks = lines.flatMap((line): Block[] => {
+    const body = /^(\S.*?) in [\d.]+s(?: \([\d:]+\))?$/.exec(unruled(line))?.[1];
+    if (body === undefined) return [];
+    const isCounted = body.split(', ').every((part) => /^\d+ [a-z]+$/.test(part));
+    if (!isCounted && body !== 'no tests ran') return [];
+    return [{ line, passed: count(body, 'passed'), failed: count(body, 'failed') + count(body, 'errors?') }];
+  });
+  return combine(blocks);
 };
 
 const unittest: OutputParser = (lines) => {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ran = /^Ran (\d+) tests? in [\d.]+s$/.exec(lines[i] as string);
-    if (!ran) continue;
+  const blocks: Block[] = [];
+  let lastIsReadable = false;
+  lines.forEach((text, i) => {
+    const ran = /^Ran (\d+) tests? in [\d.]+s$/.exec(text);
+    if (!ran) return;
     const verdict = lines.slice(i + 1).find((line) => line.trim() !== '') ?? '';
     const total = Number(ran[1]);
-    const summary = `${ran[0]}, ${verdict.trim()}`;
+    const line = `${ran[0]}, ${verdict.trim()}`;
+    lastIsReadable = true;
     if (/^FAILED \(/.test(verdict)) {
-      const counted = [...verdict.matchAll(/(?:failures|errors)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-      const failed = Math.max(counted, 1);
-      return tests(summary, Math.max(0, total - failed), failed);
+      const named = [...verdict.matchAll(/(?:failures|errors)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+      const failed = Math.max(named, 1);
+      blocks.push({ line, passed: Math.max(0, total - failed), failed });
+    } else if (/^OK\b/.test(verdict)) {
+      blocks.push({ line, passed: total, failed: 0 });
+    } else if (/^NO TESTS RAN\b/.test(verdict)) {
+      blocks.push({ line, passed: 0, failed: 0 });
+    } else {
+      lastIsReadable = false;
     }
-    if (/^OK\b/.test(verdict)) return tests(summary, total, 0);
-    if (/^NO TESTS RAN\b/.test(verdict)) return tests(summary, 0, 0);
-    return null;
-  }
-  return null;
+  });
+  const result = combine(blocks);
+  // A last run whose verdict line is missing (cut off) says nothing, unless an earlier run already failed.
+  return result?.status === 'failed' || lastIsReadable ? result : null;
 };
 
 const goTest: OutputParser = (lines, { filters }) => {
@@ -167,11 +244,12 @@ const cargoTest: OutputParser = (lines, { filters }) => {
 };
 
 const bunTest: OutputParser = (lines) => {
-  const pass = last(lines, /^\s*(\d+) pass$/);
-  const fail = last(lines, /^\s*(\d+) fail$/);
-  if (!fail || (!pass && fail[1] === '0')) return null;
-  const passed = Number(pass?.[1] ?? 0);
-  return tests(pass ? `${passed} pass, ${fail[1]} fail` : `${fail[1]} fail`, passed, Number(fail[1]));
+  const passes = all(lines, /^\s*(\d+) pass$/);
+  const fails = all(lines, /^\s*(\d+) fail$/);
+  const passed = passes.reduce((sum, match) => sum + Number(match[1]), 0);
+  const failed = fails.reduce((sum, match) => sum + Number(match[1]), 0);
+  if (fails.length === 0 || (passes.length === 0 && failed === 0)) return null;
+  return tests(passes.length > 0 ? `${passed} pass, ${failed} fail` : `${failed} fail`, passed, failed);
 };
 
 const tsc: OutputParser = (lines) => {
@@ -181,25 +259,26 @@ const tsc: OutputParser = (lines) => {
   return plain('failed', (found ?? error)[0], 'failure-marker');
 };
 
-const mypy: OutputParser = (lines) => {
-  const line = last(lines, /^(Success: no issues found in \d+ source files?|Found \d+ errors? in \d+ files? \(checked \d+ source files?\))$/);
-  return line ? plain(line[0].startsWith('Success') ? 'passed' : 'failed', line[0]) : null;
-};
+const mypy: OutputParser = (lines) =>
+  verdictLine(
+    lines,
+    /^(Success: no issues found in \d+ source files?|Found \d+ errors? in \d+ files? \(checked \d+ source files?\))$/,
+    (line) => !line[0].startsWith('Success'),
+  );
 
-const pyright: OutputParser = (lines) => {
-  const line = last(lines, /^(\d+) errors?, \d+ warnings?, \d+ informations? ?$/);
-  return line ? plain(line[1] === '0' ? 'passed' : 'failed', line[0]) : null;
-};
+const pyright: OutputParser = (lines) =>
+  verdictLine(lines, /^(\d+) errors?, \d+ warnings?, \d+ informations? ?$/, (line) => line[1] !== '0');
 
-const eslint: OutputParser = (lines) => {
-  const line = last(lines, /^✖ (\d+) problems? \((\d+) errors?, (\d+) warnings?\)$/);
-  return line ? plain(line[2] === '0' ? 'passed' : 'failed', line[0]) : null;
-};
+const eslint: OutputParser = (lines) =>
+  verdictLine(lines, /^✖ \d+ problems? \((\d+) errors?, \d+ warnings?\)$/, (line) => line[1] !== '0');
 
-const ruff: OutputParser = (lines) => {
-  const line = last(lines, /^(All checks passed!$|Found \d+ errors?\.?)/);
-  return line ? plain(line[0].startsWith('All') ? 'passed' : 'failed', line[0]) : null;
-};
+// `ruff check --fix` reports what it found and what is left: `Found 2 errors (2 fixed, 0 remaining).` is a clean run.
+const ruff: OutputParser = (lines) =>
+  verdictLine(
+    lines,
+    /^(?:All checks passed!|Found \d+ errors?(?: \(\d+ fixed, (\d+) remaining\))?\.?)$/,
+    (line) => line[0].startsWith('Found') && line[1] !== '0',
+  );
 
 const biome: OutputParser = (lines) => {
   const found = last(lines, /^Found \d+ errors?\.$/);

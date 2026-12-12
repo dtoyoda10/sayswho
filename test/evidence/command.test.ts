@@ -270,3 +270,90 @@ describe('robustness', () => {
     },
   );
 });
+
+describe('commands that run no checks', () => {
+  it.each([
+    'pytest --collect-only -q',
+    'pytest --co',
+    'pytest --version',
+    'pytest --fixtures',
+    'python -m pytest --markers',
+    'cargo test --no-run',
+    'cargo nextest list',
+    'npx vitest list',
+    'npx vitest --version',
+    'npx jest --listTests',
+    'npx jest --showConfig',
+    'go test -list . ./...',
+    'go test -c ./pkg',
+    'eslint --version',
+    'eslint --print-config src/a.ts',
+    'ruff check --show-settings',
+    'mypy --help',
+    'make --version',
+    'node scripts/gen.js --test',
+    'node -e "run()" --test',
+  ])('%s is not evidence', (command) => {
+    expect(analyzeCommand(command).invocations).toEqual([]);
+  });
+
+  it.each(['node --test', 'node --import tsx --test test/a.test.ts', 'node --test-reporter spec --test', 'cargo nextest run'])(
+    '%s still is',
+    (command) => {
+      expect(one(command).kinds).toEqual(['tests']);
+    },
+  );
+});
+
+describe('commands that change the working tree', () => {
+  it.each([
+    ['git checkout -- src/a.ts', ['.']],
+    ['git checkout main', ['.']],
+    ['git restore src/a.ts', ['.']],
+    ['git stash', ['.']],
+    ['git stash pop', ['.']],
+    ['git -C packages/a stash apply', ['.']],
+    ['git apply fix.patch', ['.']],
+    ['git reset --hard HEAD~1', ['.']],
+    ['git pull --rebase', ['.']],
+    ['git cherry-pick abc123', ['.']],
+    ['git rm src/old.ts', ['src/old.ts']],
+    ['mv src/a.ts src/b.ts', ['src/a.ts', 'src/b.ts']],
+    ['rm -f src/a.ts', ['src/a.ts']],
+    ['cp /tmp/new.ts src/a.ts', ['src/a.ts']],
+    ['npx prettier --write src', ['src']],
+    ['npx eslint --fix .', ['.']],
+    ['ruff check --fix .', ['.']],
+    ['ruff format', ['.']],
+    ['npm install lodash', ['package.json']],
+    ['pnpm add -D vitest', ['package.json']],
+    ['yarn remove lodash', ['package.json']],
+  ])('%s writes %j', (command, writes) => {
+    expect(analyzeCommand(command).writes).toEqual(writes);
+  });
+
+  it.each([
+    'git status',
+    'git diff',
+    'git checkout -b feature',
+    'git switch -c feature',
+    'git stash list',
+    'git stash show -p',
+    'git apply --check fix.patch',
+    'git reset HEAD~1',
+    'git restore --staged src/a.ts',
+    'git rm --cached src/a.ts',
+    'git clean -n',
+    'git commit -m "fix"',
+    'rm -rf dist',
+    'rm -rf node_modules/',
+    'npx prettier --check src',
+    'npx eslint .',
+    'ruff check .',
+    'ruff format --check',
+    'npm install',
+    'npm ci',
+  ])('%s writes nothing', (command) => {
+    expect(analyzeCommand(command).writes).toEqual([]);
+  });
+});
