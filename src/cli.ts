@@ -372,6 +372,15 @@ async function scanSessions(files: SessionFile[], io: CliIo): Promise<Scan> {
   return scan;
 }
 
+/** Claude Code files a session under the directory it was started in, so a subdirectory of the project has none. */
+async function ancestorWithSessions(projectsDir: string, projectDir: string): Promise<string | null> {
+  for (let dir = dirname(projectDir); dir !== dirname(dir); dir = dirname(dir)) {
+    const found = await discoverSessions({ projectsDir, projectDir: dir, sinceMs: null }).catch(() => []);
+    if (found.length > 0) return dir;
+  }
+  return null;
+}
+
 async function buildDocument(scope: Scope, io: CliIo): Promise<OutputDocument> {
   const document = (mode: OutputDocument['mode'], sessions: SessionReport[], card: ReportCard | null): OutputDocument => ({
     tool: 'sayswho',
@@ -394,10 +403,14 @@ async function buildDocument(scope: Scope, io: CliIo): Promise<OutputDocument> {
     case 'latest': {
       const [latest] = await discoverSessions({ projectsDir: scope.projectsDir, projectDir: scope.projectDir, sinceMs: null });
       if (latest === undefined) {
+        const looked = `Looked in ${join(scope.projectsDir, encodeProjectFolder(scope.projectDir))}.`;
+        const ancestor = await ancestorWithSessions(scope.projectsDir, scope.projectDir);
         throw new SayswhoError(
           'not-found',
           `no Claude Code sessions found for ${scope.projectDir}`,
-          `Looked in ${join(scope.projectsDir, encodeProjectFolder(scope.projectDir))}. Try "sayswho --all" for every project on this machine, or "sayswho demo".`,
+          ancestor === null
+            ? `${looked} Try "sayswho --all" for every project on this machine, or "sayswho demo".`
+            : `${looked} There are sessions for ${ancestor}: run "sayswho --project ${ancestor}".`,
         );
       }
       return document('ledger', [await analyzeFile(latest.path, 'claude-code')], null);

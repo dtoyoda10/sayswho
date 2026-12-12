@@ -95,10 +95,12 @@ Errors go to stderr as `sayswho: <message>`, followed by an indented hint where 
 
 | Situation | Message |
 |---|---|
-| No sessions for the current directory | `no Claude Code sessions found for <dir>`, with the folder that was searched and a pointer to `--all` and `demo` |
+| No sessions for the current directory | `no Claude Code sessions found for <dir>`, with the folder that was searched and a pointer to `--all` and `demo`; when a parent directory has sessions (Claude Code files a session under the directory it was started in), the hint names it with the `--project` command to run |
 | The Claude directory has no `projects` folder | `no Claude Code logs at <dir>`, with a pointer to `--claude-dir` |
 | `--all` or `--since` matched nothing | `no sessions matched`, naming the directory and the `--since` instant |
 | A file is missing or unreadable | `cannot read <file>: <system message>` |
+| `--session` value is neither a file nor the start of a session id | `no file and no session id starting with "<value>"`, naming both places searched |
+| A path given without a flag | `unexpected argument <path>`, with the `--session` or `--input` command to run |
 | `--input` file is not a valid transcript | `<file> is not a sayswho transcript: <what is wrong>` |
 
 In a report card, one unreadable session does not stop the run. It is reported on stderr as
