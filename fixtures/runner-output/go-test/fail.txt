@@ -1,0 +1,5 @@
+--- FAIL: TestBad (0.00s)
+    b_test.go:6: bad
+FAIL
+FAIL	acme	0.002s
+FAIL

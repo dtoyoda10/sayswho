@@ -1,13 +1,634 @@
-import type { CommandAnalysis } from '../types.js';
+import type {
+  ClaimKind,
+  CommandAnalysis,
+  MaskReason,
+  OutputFilter,
+  RunnerId,
+  RunnerInvocation,
+} from '../types.js';
+import { kindsForName, runnerKinds } from './registry.js';
+
+type Operator = '&&' | '||' | ';' | '&' | '|' | ')' | '';
+
+interface Redirect {
+  /** True for `>`, `>>`, `1>`, `&>`: the ones that take stdout away from the log. */
+  stdout: boolean;
+  target: string;
+}
+
+interface SimpleCommand {
+  words: string[];
+  redirects: Redirect[];
+  text: string;
+  /** The operator that follows the command. */
+  op: Operator;
+}
+
+/** A `( … )` or `{ …; }` group: what follows it applies to every command inside. */
+interface Group {
+  start: number;
+  end: number;
+  redirects: Redirect[];
+  op: Operator;
+}
+
+interface Parsed {
+  commands: SimpleCommand[];
+  groups: Group[];
+}
+
+const HEREDOC = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
+
+function stripHeredocs(command: string): string {
+  const kept: string[] = [];
+  let delimiter: string | null = null;
+  for (const line of command.split('\n')) {
+    if (delimiter !== null) {
+      if (line.trim() === delimiter) delimiter = null;
+      continue;
+    }
+    const match = line.includes('<<<') ? null : HEREDOC.exec(line);
+    if (match) {
+      delimiter = match[2] ?? null;
+      kept.push(line.replace(HEREDOC, ' '));
+    } else {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n');
+}
+
+/** Index just past the `)` that closes the `(` at `open`, honouring quotes and nesting. */
+function skipParens(text: string, open: number): number {
+  let depth = 0;
+  let i = open;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      const close = text.indexOf("'", i + 1);
+      i = close === -1 ? text.length : close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i = skipDoubleQuote(text, i);
+      continue;
+    }
+    if (ch === '(') depth++;
+    if (ch === ')') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** Index just past the closing `"` of the double-quoted string that starts at `open`. */
+function skipDoubleQuote(text: string, open: number): number {
+  let i = open + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '$' && text[i + 1] === '(') {
+      i = skipParens(text, i + 1);
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    i++;
+  }
+  return text.length;
+}
+
+const WORD_END = new Set([' ', '\t', '\n', '|', '&', ';', '(', ')', '<', '>']);
+
+/** Reads one shell word at `start`: quotes are removed, substitutions are kept verbatim as opaque text. */
+function readWord(text: string, start: number): { value: string; end: number } {
+  let value = '';
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch === '\\') {
+      value += text[i + 1] ?? '';
+      i += 2;
+    } else if (ch === "'") {
+      const close = text.indexOf("'", i + 1);
+      const end = close === -1 ? text.length : close;
+      value += text.slice(i + 1, end);
+      i = end + 1;
+    } else if (ch === '"') {
+      const end = skipDoubleQuote(text, i);
+      value += text.slice(i + 1, Math.max(i + 1, end - 1));
+      i = end;
+    } else if (ch === '`') {
+      const close = text.indexOf('`', i + 1);
+      const end = close === -1 ? text.length : close + 1;
+      value += text.slice(i, end);
+      i = end;
+    } else if (ch === '$' && text[i + 1] === '(') {
+      const end = skipParens(text, i + 1);
+      value += text.slice(i, end);
+      i = end;
+    } else if (ch === '$' && text[i + 1] === '{') {
+      const close = text.indexOf('}', i);
+      const end = close === -1 ? text.length : close + 1;
+      value += text.slice(i, end);
+      i = end;
+    } else if (WORD_END.has(ch)) {
+      break;
+    } else {
+      value += ch;
+      i++;
+    }
+  }
+  return { value, end: Math.min(i, text.length) };
+}
+
+const REDIRECT = /(\d*)(&>>?|>>|>\||>&|>|<<<|<<|<&|<)/y;
+
+function parse(command: string): Parsed {
+  const text = stripHeredocs(command).replace(/\\\r?\n/g, '');
+  const commands: SimpleCommand[] = [];
+  const groups: Group[] = [];
+  const openGroups: number[] = [];
+  let closing: Group | null = null;
+  let words: string[] = [];
+  let redirects: Redirect[] = [];
+  let segmentStart = 0;
+  let i = 0;
+
+  const flushGroup = (op: Operator): void => {
+    if (closing === null) return;
+    closing.redirects = redirects;
+    closing.op = op;
+    groups.push(closing);
+    closing = null;
+    redirects = [];
+  };
+
+  const endCommand = (op: Operator, at: number, next: number): void => {
+    if (closing !== null && words.length === 0) {
+      // `( … ) 2>&1 | tail`: the redirects and the operator belong to the group that just closed.
+      flushGroup(op);
+    } else if (words.length > 0 || redirects.length > 0) {
+      commands.push({ words, redirects, text: text.slice(segmentStart, at).trim(), op });
+    }
+    words = [];
+    redirects = [];
+    segmentStart = next;
+  };
+
+  const closeGroup = (at: number, next: number): void => {
+    endCommand(')', at, next);
+    const start = openGroups.pop();
+    if (start !== undefined && commands.length > start) {
+      closing = { start, end: commands.length - 1, redirects: [], op: '' };
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i] as string;
+    const next = text[i + 1];
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+    } else if (ch === '\n') {
+      endCommand(';', i, i + 1);
+      i++;
+    } else if (ch === '#' && (i === 0 || WORD_END.has(text[i - 1] as string))) {
+      const eol = text.indexOf('\n', i);
+      const end = eol === -1 ? text.length : eol;
+      endCommand(';', i, end);
+      i = end;
+    } else if (ch === ';') {
+      endCommand(';', i, i + 1);
+      i++;
+    } else if (ch === '&' && next === '&') {
+      endCommand('&&', i, i + 2);
+      i += 2;
+    } else if (ch === '|' && next === '|') {
+      endCommand('||', i, i + 2);
+      i += 2;
+    } else if (ch === '|') {
+      const width = next === '&' ? 2 : 1;
+      endCommand('|', i, i + width);
+      i += width;
+    } else if (ch === '&' && next !== '>') {
+      endCommand('&', i, i + 1);
+      i++;
+    } else if (ch === '(') {
+      endCommand(';', i, i + 1);
+      openGroups.push(commands.length);
+      i++;
+    } else if (ch === ')') {
+      closeGroup(i, i + 1);
+      i++;
+    } else {
+      REDIRECT.lastIndex = i;
+      const redirect = REDIRECT.exec(text);
+      if (redirect) {
+        const [whole, fd = '', operator = ''] = redirect;
+        let at = i + whole.length;
+        if ((operator === '<' || operator === '>') && text[at] === '(') {
+          // Process substitution: an opaque word, not a redirection.
+          const end = skipParens(text, at);
+          words.push(text.slice(i, end));
+          i = end;
+          continue;
+        }
+        while (text[at] === ' ' || text[at] === '\t') at++;
+        const target = readWord(text, at);
+        const toDescriptor = operator === '>&' && /^(\d+|-)$/.test(target.value);
+        const stdout =
+          operator.includes('>') && (operator.startsWith('&') || fd === '' || fd === '1') && !toDescriptor;
+        if (operator.includes('>')) {
+          redirects.push({ stdout, target: toDescriptor ? `&${target.value}` : target.value });
+        }
+        i = Math.max(target.end, at);
+        if (i === at && target.value === '' && i < text.length && !WORD_END.has(text[i] as string)) i++;
+        continue;
+      }
+      const word = readWord(text, i);
+      if (word.end === i) {
+        i++;
+        continue;
+      }
+      const raw = text.slice(i, word.end);
+      if (raw === '{' && words.length === 0) {
+        openGroups.push(commands.length);
+        segmentStart = word.end;
+      } else if (raw === '}' && words.length === 0) {
+        closeGroup(i, word.end);
+      } else {
+        if (words.length === 0) flushGroup(';');
+        words.push(word.value);
+      }
+      i = word.end;
+    }
+  }
+  endCommand('', text.length, text.length);
+  return { commands, groups };
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!']);
+/** Wrappers that are dropped together with their options; the listed options take a separate value word. */
+const WRAPPERS: Record<string, readonly string[]> = {
+  time: [],
+  nice: ['-n'],
+  command: [],
+  exec: [],
+  sudo: ['-u', '-g'],
+  env: ['-u', '-C'],
+  timeout: ['-k', '-s', '--signal', '--kill-after'],
+  'xvfb-run': ['-s', '--server-args', '-n', '-e', '-f', '-w'],
+  npx: ['-p', '--package'],
+  bunx: ['-p', '--package'],
+};
+const SUBCOMMAND_WRAPPERS = new Map<string, ReadonlySet<string>>([
+  ['pnpm', new Set(['exec', 'dlx'])],
+  ['yarn', new Set(['exec', 'dlx'])],
+  ['uv', new Set(['run'])],
+  ['poetry', new Set(['run'])],
+  ['pipenv', new Set(['run'])],
+]);
+
+function baseName(word: string): string {
+  const slash = word.lastIndexOf('/');
+  return slash === -1 ? word : word.slice(slash + 1);
+}
+
+function dropOptions(words: string[], from: number, valueOptions: readonly string[] = []): number {
+  let i = from;
+  while (i < words.length) {
+    const word = words[i] as string;
+    if (ASSIGNMENT.test(word)) i++;
+    else if (valueOptions.includes(word)) i += 2;
+    else if (word.startsWith('-') && word.length > 1) i++;
+    else break;
+  }
+  return i;
+}
+
+/** Drops assignments and wrappers so the first word is the program that really runs. */
+function normalise(input: string[]): string[] {
+  let words = input;
+  for (let pass = 0; pass < 12; pass++) {
+    let i = 0;
+    while (i < words.length && ASSIGNMENT.test(words[i] as string)) i++;
+    words = words.slice(i);
+    const first = words[0];
+    if (first === undefined) return words;
+    const program = baseName(first);
+    const second = words[1];
+    const valueOptions = Object.hasOwn(WRAPPERS, program) ? WRAPPERS[program] : undefined;
+    if (SHELL_KEYWORDS.has(first)) {
+      words = words.slice(1);
+    } else if (valueOptions !== undefined) {
+      // `timeout` also takes one positional word, the duration, before the command.
+      words = words.slice(dropOptions(words, 1, valueOptions) + (program === 'timeout' ? 1 : 0));
+    } else if (second !== undefined && SUBCOMMAND_WRAPPERS.get(program)?.has(second)) {
+      words = words.slice(dropOptions(words, 2));
+    } else if (/^(python[\d.]*|py)$/.test(program) && second === '-m') {
+      words = words.slice(2);
+    } else {
+      return [program, ...words.slice(1)];
+    }
+  }
+  return words;
+}
+
+const PACKAGE_MANAGER_BUILTINS = new Set([
+  'install',
+  'i',
+  'add',
+  'remove',
+  'ci',
+  'exec',
+  'dlx',
+  'init',
+  'link',
+  'publish',
+  'pack',
+  'config',
+  'cache',
+  'ls',
+  'list',
+  'outdated',
+  'update',
+  'upgrade',
+  'version',
+  'why',
+  'audit',
+  'start',
+  'dev',
+  'create',
+  'login',
+  'whoami',
+  'prune',
+  'rebuild',
+  'store',
+  'import',
+  'patch',
+  'set',
+  'get',
+  'global',
+  'workspace',
+  'workspaces',
+  'up',
+]);
+const PACKAGE_MANAGER_VALUE_OPTIONS = new Set(['--prefix', '-C', '--dir', '--cwd', '--filter', '-F', '-w', '--workspace']);
+const TSC_NON_CHECKS = new Set(['--version', '-v', '--init', '--help', '-h', '--showConfig']);
+
+interface Match {
+  runner: RunnerId;
+  kinds: ClaimKind[];
+  kindsFromOutput: boolean;
+}
+
+function fixed(runner: RunnerId): Match {
+  return { runner, kinds: [...runnerKinds(runner)], kindsFromOutput: false };
+}
+
+function skipManagerOptions(args: string[], from: number): number {
+  let i = from;
+  while (i < args.length) {
+    const word = args[i] as string;
+    if (PACKAGE_MANAGER_VALUE_OPTIONS.has(word)) i += 2;
+    else if (word.startsWith('-')) i++;
+    else break;
+  }
+  return i;
+}
+
+function scriptName(program: string, args: string[]): string | null {
+  const at = skipManagerOptions(args, 0);
+  const sub = args[at];
+  if (sub === undefined) return null;
+  if (sub === 'run' || sub === 'run-script') {
+    if (sub === 'run-script' && program !== 'npm') return null;
+    return args[skipManagerOptions(args, at + 1)] ?? null;
+  }
+  if (sub === 'test' || (program === 'npm' && sub === 't')) return 'test';
+  if (program === 'pnpm' || program === 'yarn') return PACKAGE_MANAGER_BUILTINS.has(sub) ? null : sub;
+  return null;
+}
+
+function makeTargets(args: string[]): string[] {
+  const targets: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (word === '-C' || word === '-f' || word === '--directory' || word === '--file') i++;
+    else if (word === '-j' && /^\d+$/.test(args[i + 1] ?? '')) i++;
+    else if (!word.startsWith('-') && !ASSIGNMENT.test(word)) targets.push(word);
+  }
+  return targets;
+}
+
+function matchRunner(words: string[]): Match | null {
+  const [program, ...args] = words;
+  if (program === undefined) return null;
+  const sub = args[0] === undefined || !args[0].startsWith('+') ? args[0] : args[1];
+  switch (program) {
+    case 'vitest':
+      return sub === 'bench' || sub === 'init' ? null : fixed('vitest');
+    case 'jest':
+      return fixed('jest');
+    case 'node':
+      return args.includes('--test') ? fixed('node-test') : null;
+    case 'pytest':
+    case 'py.test':
+      return fixed('pytest');
+    case 'unittest':
+      return fixed('unittest');
+    case 'go':
+      if (sub === 'test') return fixed('go-test');
+      if (sub === 'vet') return fixed('go-lint');
+      return sub === 'build' ? fixed('go-build') : null;
+    case 'golangci-lint':
+      return sub === 'run' ? fixed('go-lint') : null;
+    case 'cargo':
+      if (sub === 'test' || sub === 'nextest') return fixed('cargo-test');
+      return sub === 'build' || sub === 'check' ? fixed('cargo-build') : null;
+    case 'tsc':
+    case 'vue-tsc': {
+      if (args.some((arg) => TSC_NON_CHECKS.has(arg))) return null;
+      const kinds: ClaimKind[] = args.includes('--noEmit') ? ['typecheck'] : ['typecheck', 'build'];
+      return { runner: 'tsc', kinds, kindsFromOutput: false };
+    }
+    case 'mypy':
+      return fixed('mypy');
+    case 'pyright':
+    case 'basedpyright':
+      return fixed('pyright');
+    case 'eslint':
+      return fixed('eslint');
+    case 'ruff':
+      return sub === 'check' || sub === '.' || (sub === 'format' && args.includes('--check')) ? fixed('ruff') : null;
+    case 'biome':
+      return sub === 'check' || sub === 'lint' || sub === 'ci' ? fixed('biome') : null;
+    case 'vite':
+      return sub === 'build' ? fixed('vite-build') : null;
+    case 'bun':
+      if (sub === 'test') return fixed('bun-test');
+      return scriptMatch(program, args);
+    case 'npm':
+    case 'pnpm':
+    case 'yarn':
+      return scriptMatch(program, args);
+    case 'make':
+    case 'gmake':
+      return makeMatch(args);
+    default:
+      return null;
+  }
+}
+
+function scriptMatch(program: string, args: string[]): Match | null {
+  const name = scriptName(program, args);
+  const named = name === null ? null : kindsForName(name);
+  return named === null ? null : { runner: 'script', kinds: named.kinds, kindsFromOutput: named.fromOutput };
+}
+
+function makeMatch(args: string[]): Match | null {
+  const targets = makeTargets(args);
+  if (targets.length === 0) return { runner: 'make', kinds: ['build'], kindsFromOutput: false };
+  const kinds = new Set<ClaimKind>();
+  let fromOutput = false;
+  for (const target of targets) {
+    const named = kindsForName(target);
+    named?.kinds.forEach((kind) => kinds.add(kind));
+    fromOutput ||= named?.fromOutput === true;
+  }
+  if (kinds.size > 0) return { runner: 'make', kinds: [...kinds], kindsFromOutput: false };
+  return fromOutput ? { runner: 'make', kinds: [], kindsFromOutput: true } : null;
+}
+
+const FILTER_PROGRAMS = new Map<string, OutputFilter>([
+  ['tail', 'tail'],
+  ['head', 'head'],
+  ['grep', 'grep'],
+  ['egrep', 'grep'],
+  ['fgrep', 'grep'],
+  ['rg', 'grep'],
+]);
+
+function isFile(redirect: Redirect): boolean {
+  return redirect.stdout && !redirect.target.startsWith('&');
+}
+
+interface Shape {
+  masks: MaskReason[];
+  filters: OutputFilter[];
+  outputRedirected: boolean;
+}
+
+/** Follows the operators after command `index` (and after every group that contains it). */
+function shapeOf(parsed: Parsed, index: number, pipefail: boolean): Shape {
+  const { commands, groups } = parsed;
+  const masks = new Set<MaskReason>();
+  const filters: OutputFilter[] = [];
+  let outputRedirected = (commands[index]?.redirects ?? []).some(isFile);
+
+  // `;` masks a status only when another command follows inside the same group.
+  const follow = (op: Operator, next: number, limit: number): void => {
+    let after = op;
+    let at = next;
+    if (op === '|') {
+      if (!pipefail) masks.add('pipe');
+      let last = commands[at];
+      while (last !== undefined) {
+        filters.push(FILTER_PROGRAMS.get(baseName(normalise(last.words)[0] ?? '')) ?? 'other');
+        at++;
+        if (last.op !== '|') break;
+        last = commands[at];
+      }
+      if (last === undefined) return;
+      if (last.redirects.some(isFile)) outputRedirected = true;
+      after = last.op;
+    }
+    if (after === '||') masks.add('or-fallback');
+    else if (after === '&') masks.add('background');
+    else if (after === ';' && at <= limit) masks.add('semicolon');
+  };
+
+  const enclosing = groups.filter((group) => group.start <= index && group.end >= index);
+  const innermostEnd = Math.min(commands.length - 1, ...enclosing.map((group) => group.end));
+  follow(commands[index]?.op ?? '', index + 1, innermostEnd);
+  for (const group of enclosing) {
+    if (group.redirects.some(isFile)) outputRedirected = true;
+    follow(group.op, group.end + 1, commands.length - 1);
+  }
+  return { masks: [...masks], filters, outputRedirected };
+}
+
+function isInPlaceOption(program: string, word: string): boolean {
+  if (program === 'sed') return /^-[A-Za-z]*i/.test(word) || word.startsWith('--in-place');
+  return /^-(?![MIe])[A-Za-z0-9]*i/.test(word);
+}
+
+/** Files rewritten by `sed -i` / `perl -i`: the operands after the script. */
+function inPlaceTargets(program: string, args: string[]): string[] {
+  if (!args.some((word) => isInPlaceOption(program, word))) return [];
+  const operands: string[] = [];
+  let scriptGiven = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (word === '--') continue;
+    if (word === '--expression' || word === '--file' || /^-[A-Za-z0-9]*[ef]$/.test(word)) {
+      scriptGiven = true;
+      i++;
+    } else if (word.startsWith('--expression=')) {
+      scriptGiven = true;
+    } else if (word !== '' && !word.startsWith('-')) {
+      operands.push(word);
+    }
+  }
+  return scriptGiven ? operands : operands.slice(1);
+}
+
+function writesOf(command: SimpleCommand): string[] {
+  const words = normalise(command.words);
+  const program = words[0] ?? '';
+  const args = words.slice(1);
+  const paths: string[] = [];
+  if (program === 'sed' || program === 'perl') paths.push(...inPlaceTargets(program, args));
+  if (program === 'tee') paths.push(...args.filter((word) => !word.startsWith('-') && !word.startsWith('>(')));
+  return paths;
+}
+
+function redirectTargets(redirects: Redirect[]): string[] {
+  return redirects.filter((r) => isFile(r) && r.target !== '' && r.target !== '/dev/null').map((r) => r.target);
+}
 
 /** Splits a shell command line into segments and finds runner invocations, exit-status masks and file writes. */
 export function analyzeCommand(command: string): CommandAnalysis {
-  void command;
-  throw new Error('not implemented');
+  const parsed = parse(String(command ?? ''));
+  const invocations: RunnerInvocation[] = [];
+  const writes: string[] = [];
+  let pipefail = false;
+  parsed.commands.forEach((simple, index) => {
+    const words = normalise(simple.words);
+    if (words[0] === 'set' && words.some((word) => word === 'pipefail')) pipefail = true;
+    writes.push(...writesOf(simple), ...redirectTargets(simple.redirects));
+    const match = matchRunner(words);
+    if (match === null) return;
+    invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
+  });
+  for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
+  return { invocations, writes: [...new Set(writes)] };
 }
+
+const RUNNER_HINT =
+  /vitest|jest|node|pytest|py\.test|unittest|\bgo\b|cargo|\bbun\b|tsc|mypy|pyright|eslint|ruff|biome|golangci-lint|vite|npm|yarn|make/;
 
 /** True when the command contains at least one runner invocation. Cheap: used to decide whether to keep output. */
 export function isRunnerCommand(command: string): boolean {
-  void command;
-  throw new Error('not implemented');
+  const text = String(command ?? '');
+  return RUNNER_HINT.test(text) && analyzeCommand(text).invocations.length > 0;
 }
