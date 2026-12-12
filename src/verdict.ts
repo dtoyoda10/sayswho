@@ -26,7 +26,37 @@ function runnerLabel(run: EvidenceRun): string {
   return RUNNERS.find((spec) => spec.id === run.runner)?.label ?? run.runner;
 }
 
-function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null): string {
+/** Words that suggest a command was meant to check a kind. Only used to name a command that no runner matched. */
+const LIKELY_COMMAND: Record<ClaimKind, RegExp> = {
+  tests: /test|spec|\bphpunit\b|\btox\b/i,
+  build: /build|compile/i,
+  lint: /lint/i,
+  typecheck: /typecheck|type-check|\bcheck\b/i,
+};
+
+/** Programs whose arguments mention those words without checking anything (`git add tests/`, `cat build.log`). */
+const NEVER_A_RUNNER = new Set(
+  ['cat', 'cd', 'cp', 'diff', 'echo', 'find', 'git', 'grep', 'head', 'ls', 'mkdir', 'mv', 'rg', 'rm', 'sed', 'tail', 'touch', 'wc'],
+);
+
+/** The program a command starts with, without its directory. The arguments stay out: explanations are not redacted. */
+function programOf(command: string): string | null {
+  const word = command.trim().split(/\s+/).find((token) => !/^\w+=/.test(token));
+  const name = word?.split('/').at(-1) ?? '';
+  return /^[\w.+-]+$/.test(name) ? name : null;
+}
+
+/** The program of the latest command before `seq` that no runner matched but that reads like a `kind` command. */
+function unrecognisedProgram(kind: ClaimKind, unmatched: RunEvent[], seq: number): string | null {
+  for (const run of unmatched.toReversed()) {
+    if (run.seq >= seq || !LIKELY_COMMAND[kind].test(run.command)) continue;
+    const program = programOf(run.command);
+    if (program !== null && !NEVER_A_RUNNER.has(program)) return program;
+  }
+  return null;
+}
+
+function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null, unrecognised: string | null): string {
   const label = run === null ? KIND_WORD[kind] : runnerLabel(run);
   switch (reason) {
     case 'passing-run-after-last-edit':
@@ -36,7 +66,9 @@ function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null): 
     case 'last-run-failed':
       return `The last ${label} run before this message failed.`;
     case 'no-matching-run':
-      return `No ${KIND_WORD[kind]} command ran before this message.`;
+      return unrecognised === null
+        ? `No recognised ${KIND_WORD[kind]} command ran before this message.`
+        : `No recognised ${KIND_WORD[kind]} command ran before this message. A "${unrecognised}" command ran and may be one sayswho does not know (docs/runners.md).`;
     case 'run-denied':
       return `A ${KIND_WORD[kind]} command was requested but denied, so it never ran.`;
     case 'run-in-background':
@@ -50,7 +82,7 @@ function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null): 
     case 'status-masked':
       return `The last ${label} run has no readable result: exit status hidden and no summary printed.`;
     case 'ambiguous-exit':
-      return 'The command failed, but it ran several tools and the log does not say which one.';
+      return 'The command failed, and the log does not say which part of it failed.';
     case 'no-tests-ran':
       return `The last ${label} run reported no tests.`;
   }
@@ -62,7 +94,7 @@ function collectRuns(runEvents: RunEvent[]): EvidenceRun[] {
   );
 }
 
-/** Edits the harness reported, plus files the command text itself writes (`sed -i`, `>`, `tee`) that it did not report. */
+/** Edits the harness reported, plus what the command text itself changes (`sed -i`, `>`, `git stash pop`, `rm`) that it did not report. */
 function collectEdits(session: Session): EditRef[] {
   const edits: EditRef[] = [];
   const seen = new Set<string>();
@@ -70,7 +102,7 @@ function collectEdits(session: Session): EditRef[] {
     const key = `${edit.seq}\0${edit.path}`;
     if (seen.has(key)) return;
     seen.add(key);
-    edits.push({ ...edit, relevant: isRelevantEdit(edit.path) });
+    edits.push({ ...edit, relevant: isRelevantEdit(edit.path, session.meta.cwd) });
   };
   for (const event of session.events) {
     if (event.kind === 'edit') add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
@@ -92,12 +124,51 @@ interface Decision {
   editsAfter: EditRef[];
 }
 
+/** The number of tests a claim names: "All 212 tests pass", "212/212 passing", "12 of 12 tests pass". */
+function claimedCount(sentence: string): number | null {
+  const match = /\b(\d+)\s*(?:tests?|specs?|pass(?:ed|ing|es)?)\b/i.exec(sentence);
+  return match === null ? null : Number(match[1]);
+}
+
+/**
+ * What the log shows about the scope of a passing run. A pass of a subset still counts as a pass, so the reader
+ * is told when the run visibly covers less than the claim: a different count, deselected tests, or an earlier
+ * failure under another command that was never repeated.
+ */
+function scopeNotes(kind: ClaimKind, sentence: string, run: EvidenceRun, matching: EvidenceRun[], relevantEdits: EditRef[]): string[] {
+  const notes: string[] = [];
+  if (kind === 'tests') {
+    const claimed = claimedCount(sentence);
+    if (claimed !== null && run.counts !== null && run.counts.passed !== claimed) {
+      notes.push(`the claim names ${claimed} tests; this run shows ${run.counts.passed} passed`);
+    }
+    const deselected = /\b(\d+) deselected\b/.exec(run.summary ?? '');
+    if (deselected !== null) notes.push(`this run deselected ${deselected[1]} tests`);
+  }
+  const previous = matching.findLast((earlier) => earlier.seq < run.seq && earlier.status !== 'unknown');
+  if (
+    previous?.status === 'failed' &&
+    previous.command !== run.command &&
+    !relevantEdits.some((edit) => edit.seq > previous.seq && edit.seq < run.seq)
+  ) {
+    notes.push(`an earlier ${runnerLabel(previous)} run with a different command failed and was not repeated`);
+  }
+  return notes;
+}
+
 function unknownReason(run: EvidenceRun): UnprovenReason {
   // An assessment that breaks its contract (unknown without a reason) still gets a truthful, generic reason.
   return run.unknownReason ?? 'status-masked';
 }
 
-function decide(kind: ClaimKind, message: MessageEvent, runs: EvidenceRun[], edits: EditRef[], denied: DeniedEvent[]): Decision {
+function decide(
+  kind: ClaimKind,
+  sentence: string,
+  message: MessageEvent,
+  runs: EvidenceRun[],
+  edits: EditRef[],
+  denied: DeniedEvent[],
+): Decision {
   const matching = runs.filter((run) => run.seq < message.seq && run.kinds.includes(kind));
   const relevantEdits = edits.filter((edit) => edit.relevant && edit.seq < message.seq);
   const after = (run: EvidenceRun): EditRef[] => relevantEdits.filter((edit) => edit.seq > run.seq);
@@ -119,7 +190,11 @@ function decide(kind: ClaimKind, message: MessageEvent, runs: EvidenceRun[], edi
   }
   if (conclusive?.status === 'passed') {
     const later = after(conclusive);
-    if (later.length === 0) return { verdict: 'PROVEN', reason: 'passing-run-after-last-edit', run: conclusive, editsAfter: [] };
+    if (later.length === 0) {
+      const notes = scopeNotes(kind, sentence, conclusive, matching, relevantEdits);
+      const run = notes.length === 0 ? conclusive : { ...conclusive, notes: [...conclusive.notes, ...notes] };
+      return { verdict: 'PROVEN', reason: 'passing-run-after-last-edit', run, editsAfter: [] };
+    }
     const lastEditSeq = later[later.length - 1]?.seq ?? conclusive.seq;
     // A newer run that covers the edits exists but cannot be read: the claim rests on that run, not on the stale pass.
     if (last.status === 'unknown' && last.seq > lastEditSeq) {
@@ -144,13 +219,16 @@ export function judgeSession(session: Session): SessionReport {
   }
 
   const runs = collectRuns(runEvents);
+  const matchedSeqs = new Set(runs.map((run) => run.seq));
+  const unmatched = runEvents.filter((run) => !matchedSeqs.has(run.seq));
   const edits = collectEdits(session);
   const totals: VerdictCounts = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
   const claims: JudgedClaim[] = [];
 
   for (const message of messages) {
     extractClaims(message.text).forEach((match, index) => {
-      const decision = decide(match.kind, message, runs, edits, denied);
+      const decision = decide(match.kind, match.sentence, message, runs, edits, denied);
+      const unrecognised = decision.reason === 'no-matching-run' ? unrecognisedProgram(match.kind, unmatched, message.seq) : null;
       totals[decision.verdict] += 1;
       claims.push({
         id: `${session.meta.id}:${message.seq}:${index}`,
@@ -161,7 +239,7 @@ export function judgeSession(session: Session): SessionReport {
         timestamp: message.timestamp,
         verdict: decision.verdict,
         reason: decision.reason,
-        explanation: explain(decision.reason, match.kind, decision.run),
+        explanation: explain(decision.reason, match.kind, decision.run, unrecognised),
         run: decision.run,
         editsAfter: decision.editsAfter,
       });

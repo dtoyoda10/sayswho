@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -130,6 +130,13 @@ describe('help and version', () => {
     }
     expect(scripted.discoverSessions).not.toHaveBeenCalled();
   });
+
+  test('a lone "help" is --help, and no help line is wider than 80 columns', async () => {
+    const result = await cli(['help']);
+    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result.stdout).toBe((await cli(['--help'])).stdout);
+    expect(result.stdout.split('\n').filter((line) => line.length > 80)).toEqual([]);
+  });
 });
 
 describe('scope and mode', () => {
@@ -189,6 +196,61 @@ describe('scope and mode', () => {
     expect(scripted.discoverSessions).not.toHaveBeenCalled();
   });
 
+  describe('--session with an id from the report card', () => {
+    const ids = ['d4a1b2c3-0000-4000-8000-000000000004', 'd4ffffff-0000-4000-8000-000000000005', 'c3d4e5f6-0000-4000-8000-000000000003'];
+    beforeEach(() => {
+      scripted.discoverSessions.mockResolvedValue(ids.map(file));
+    });
+
+    test('a unique prefix or the full id reads that session, across every project', async () => {
+      for (const given of ['d4a1b2c3', 'c3', ids[0]!]) {
+        expect((await cli(['--session', given, '--claude-dir', '/elsewhere'])).code).toBe(0);
+        const expected = ids.find((id) => id.startsWith(given))!;
+        expect(scripted.analyzeFile.mock.lastCall).toEqual([file(expected).path, 'claude-code']);
+        expect(lastQuery()).toEqual({ projectsDir: '/elsewhere/projects', projectDir: null, sinceMs: null });
+      }
+    });
+
+    test('an existing file wins over an id, and a path is never looked up', async () => {
+      await cli(['--session', 'd4a1b2c3'], { cwd: scratch.slice(0, scratch.lastIndexOf('/')) });
+      await cli(['--session', scratch.slice(scratch.lastIndexOf('/') + 1)], { cwd: scratch.slice(0, scratch.lastIndexOf('/')) });
+      expect(scripted.analyzeFile.mock.lastCall).toEqual([scratch, 'claude-code']);
+      await cli(['--session', 'logs/d4a1b2c3']);
+      expect(scripted.analyzeFile.mock.lastCall).toEqual(['/home/dev/acme-api/logs/d4a1b2c3', 'claude-code']);
+      expect(scripted.discoverSessions).toHaveBeenCalledTimes(1);
+    });
+
+    test('no match: exit 2 and where it looked', async () => {
+      expect(await cli(['--session', 'beef'])).toMatchObject({
+        code: 2,
+        stdout: '',
+        stderr:
+          'sayswho: no file and no session id starting with "beef"\n' +
+          `  Looked in /home/dev/acme-api and ${PROJECTS}. Pass a .jsonl path, or a session id from "sayswho --all".\n`,
+      });
+      expect(scripted.analyzeFile).not.toHaveBeenCalled();
+    });
+
+    test('several matches: exit 2 and the candidates', async () => {
+      expect(await cli(['--session', 'd4'])).toMatchObject({
+        code: 2,
+        stdout: '',
+        stderr:
+          'sayswho: session id "d4" matches 2 sessions\n' +
+          '  Give more of the id, or the file:\n' +
+          `  ${ids[0]}  ${file(ids[0]!).path}\n` +
+          `  ${ids[1]}  ${file(ids[1]!).path}\n`,
+      });
+      expect(scripted.analyzeFile).not.toHaveBeenCalled();
+    });
+
+    test('without a Claude directory the value is reported as a file', async () => {
+      scripted.discoverSessions.mockRejectedValue(new SayswhoError('not-found', 'no Claude Code logs at /x'));
+      await cli(['--session', 'd4a1b2c3']);
+      expect(scripted.analyzeFile.mock.lastCall).toEqual(['/home/dev/acme-api/d4a1b2c3', 'claude-code']);
+    });
+  });
+
   test('demo: ledger mode, the bundled sessions in file-name order, card set', async () => {
     const result = await cli(['demo', '--json']);
     expect(result.code).toBe(0);
@@ -201,6 +263,13 @@ describe('scope and mode', () => {
     expect(document.sessions.map((item) => item.session.id)).toEqual(['01-proven', '02-stale']);
     expect(document.card).toMatchObject({ sessionsScanned: 2, claims: 2 });
     expect(scripted.discoverSessions).not.toHaveBeenCalled();
+  });
+
+  test('a lone "help" is --help, and no help line is wider than 80 columns', async () => {
+    const result = await cli(['help']);
+    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result.stdout).toBe((await cli(['--help'])).stdout);
+    expect(result.stdout.split('\n').filter((line) => line.length > 80)).toEqual([]);
   });
 });
 
@@ -321,7 +390,34 @@ describe('input errors', () => {
       code: 2,
       stderr: 'sayswho: cannot read run.json: it holds no Claude Code session records\n  If it is a generic JSON transcript, pass it with --input run.json\n',
     });
-    expect((await cli(['--session', 'empty.jsonl'])).code).toBe(0);
+  });
+
+  test('a .jsonl with no session records is rejected unless the file is empty', async () => {
+    const empty = report('run', []);
+    scripted.analyzeFile.mockResolvedValue({ ...empty, prompts: [], session: { ...empty.session, cwd: null, versions: [], startedAt: null, endedAt: null } });
+    const other = join(scratch, 'other.jsonl');
+    writeFileSync(other, '{"level":"info","msg":"All tests pass."}\n');
+    expect(await cli(['--session', other, '--fail-on', 'stale,contradicted,unproven'])).toMatchObject({
+      code: 2,
+      stdout: '',
+      stderr: `sayswho: cannot read ${other}: it holds no Claude Code session records\n  A Claude Code log has user and assistant records with a sessionId; this file has none.\n`,
+    });
+    const zeroBytes = join(scratch, 'empty.jsonl');
+    writeFileSync(zeroBytes, '');
+    expect(await cli(['--session', zeroBytes])).toMatchObject({ code: 0, stderr: '' });
+  });
+
+  test('a stray file argument: the hint is the exact command to run', async () => {
+    expect((await cli(['logs/abc.jsonl'])).stderr).toBe(
+      'sayswho: unexpected argument "logs/abc.jsonl"\n  To read a session file: sayswho --session logs/abc.jsonl\n',
+    );
+    expect((await cli(['run.json'])).stderr).toBe('sayswho: unexpected argument "run.json"\n  To read a generic JSON transcript: sayswho --input run.json\n');
+    expect((await cli([scratch])).stderr).toBe(`sayswho: unexpected argument "${scratch}"\n  To read a session file: sayswho --session ${scratch}\n`);
+    expect(await cli(['report'])).toMatchObject({
+      code: 2,
+      stderr: 'sayswho: unexpected argument "report"\n  The only command is "demo". Run "sayswho --help" for usage.\n',
+    });
+    expect((await cli(['help', '--all'])).stderr).toContain('unexpected argument "help"');
   });
 
   test('an internal error is not swallowed', async () => {

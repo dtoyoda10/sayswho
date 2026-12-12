@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +113,27 @@ describe('one session', () => {
     expect(result.stderr).toBe('');
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('| PROVEN |');
+  });
+
+  test('a project that lives under /tmp still goes stale when its source is edited', () => {
+    const input = join(scratch, 'tmp-project.json');
+    const events = [
+      { type: 'run', command: 'pytest -q', output: '3 passed in 0.10s', exitCode: 0 },
+      { type: 'edit', path: 'src/cart.py' },
+      { type: 'message', text: 'All tests pass.', final: true },
+    ];
+    writeFileSync(input, JSON.stringify({ sayswho: 1, session: { id: 'tmp-project', cwd: '/tmp/work/app' }, events }));
+    const result = sayswho('--input', input, '--fail-on', 'stale');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('STALE');
+    expect(result.stdout).toMatch(/edits .*src\/cart\.py/);
+  });
+
+  test('a session named by the id prefix the report card prints', () => {
+    const result = sayswho('--session', 'd4a1b2c3', '--claude-dir', claudeHome);
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('session d4a1b2c3');
   });
 });
 

@@ -1,4 +1,4 @@
-import { statSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { claudeProjectsDir, discoverSessions, encodeProjectFolder } from './adapters/discover.js';
 import { aggregate, compareNewestFirst } from './aggregate.js';
@@ -14,30 +14,35 @@ import { EXIT_FAIL_ON, EXIT_OK, EXIT_USAGE } from './types.js';
 import type { CliIo, Harness, OutputDocument, OutputFormat, ReportCard, SessionFile, SessionReport, Verdict } from './types.js';
 import { VERSION } from './version.js';
 
-const HELP = `sayswho ${VERSION}: checks what the agent said about tests, build, lint and typecheck against the session log
+const HELP = `sayswho ${VERSION}: checks what the agent said about tests, build, lint and
+typecheck against the session log
 
 Usage
-  sayswho [options]         ledger for the latest Claude Code session of the current directory
-  sayswho --all [options]   report card across every project under the Claude directory
-  sayswho demo [options]    the four bundled synthetic sessions: ledgers, then the report card
+  sayswho [options]        ledger for the latest Claude Code session here
+  sayswho --all [options]  report card across every project
+  sayswho demo [options]   four bundled synthetic sessions, then the card
 
 Scope
-  --all                     every project folder (report card)
-  --since <when>            sessions modified since <N>d, <N>h or YYYY-MM-DD (report card)
-  --session <file>          read this Claude Code .jsonl file
-  --input <file>            read a generic JSON transcript (docs/generic-input.md)
-  --project <dir>           use <dir> instead of the current directory
-  --claude-dir <dir>        Claude directory (default: $CLAUDE_CONFIG_DIR, else ~/.claude)
+  --all                 every project folder (report card)
+  --since <when>        sessions modified since <N>d, <N>h or YYYY-MM-DD
+                        (report card)
+  --session <file|id>   read one Claude Code session: a .jsonl file, or an
+                        id (or its first characters) as the card lists it
+  --input <file>        read a generic JSON transcript (docs/generic-input.md)
+  --project <dir>       use <dir> instead of the current directory
+  --claude-dir <dir>    Claude directory (default: $CLAUDE_CONFIG_DIR, else
+                        ~/.claude)
 
 Output
-  --format <name>           terminal (default), json, markdown or html
-  --json                    same as --format json
-  -o, --out <file>          write the report to <file> instead of stdout
-  --redact                  hash paths, drop command arguments, claim text and titles
-  --no-color                disable colour
-  --fail-on <verdicts>      exit 1 if any claim is stale, contradicted or unproven (comma list)
-  -h, --help                show this help
-  -V, --version             print the version
+  --format <name>       terminal (default), json, markdown or html
+  --json                same as --format json
+  -o, --out <file>      write the report to <file> instead of stdout
+  --redact              hash paths, drop command arguments, claim text, titles
+  --no-color            disable colour
+  --fail-on <verdicts>  exit 1 if any claim has one of these verdicts:
+                        comma list of stale, contradicted, unproven
+  -h, --help            show this help
+  -V, --version         print the version
 
 Verdicts (evidence status, read from the log)
   PROVEN        a passing run exists and no relevant edit followed it
@@ -46,11 +51,13 @@ Verdicts (evidence status, read from the log)
   UNPROVEN      no readable passing run; the reason is always given
 
 Exit codes
-  0  success    1  --fail-on matched    2  usage error or unreadable input    3  internal error
+  0  success              2  usage error or unreadable input
+  1  --fail-on matched    3  internal error
 
 Examples
   sayswho
   sayswho --all --since 30d --redact
+  sayswho --session d4a1b2c3
   sayswho --format markdown >> pr-body.md
   sayswho --format html --out timeline.html
   sayswho --fail-on contradicted,stale
@@ -73,12 +80,20 @@ interface ParsedArgs {
   switches: Set<Switch>;
 }
 
-function parseArgs(argv: string[]): ParsedArgs | 'help' | 'version' {
+/** A stray file path is the natural first attempt after the card says "Read one session": name the flag it needs. */
+function strayArgumentHint(arg: string, cwd: string): string {
+  if (/\.json$/i.test(arg)) return `To read a generic JSON transcript: sayswho --input ${arg}`;
+  if (/\.jsonl$/i.test(arg) || existsSync(resolve(cwd, arg))) return `To read a session file: sayswho --session ${arg}`;
+  return `The only command is "demo". ${USAGE_HINT}`;
+}
+
+function parseArgs(argv: string[], cwd: string): ParsedArgs | 'help' | 'version' {
   const parsed: ParsedArgs = { demo: false, values: new Map(), switches: new Set() };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? '';
     if (!arg.startsWith('-')) {
-      if (arg !== 'demo' || parsed.demo) throw usage(`unexpected argument "${arg}"`, `The only command is "demo". ${USAGE_HINT}`);
+      if (arg === 'help' && argv.length === 1) return 'help';
+      if (arg !== 'demo' || parsed.demo) throw usage(`unexpected argument "${arg}"`, strayArgumentHint(arg, cwd));
       parsed.demo = true;
       continue;
     }
@@ -113,7 +128,7 @@ function parseArgs(argv: string[]): ParsedArgs | 'help' | 'version' {
 
 type Scope =
   | { kind: 'demo' }
-  | { kind: 'file'; path: string; harness: Harness }
+  | { kind: 'file'; path: string; harness: Harness; projectsDir: string }
   | { kind: 'latest'; projectsDir: string; projectDir: string }
   | { kind: 'card'; projectsDir: string; projectDir: string | null; sinceMs: number | null };
 
@@ -189,10 +204,10 @@ function resolveScope(args: ParsedArgs, io: CliIo): Scope {
       '--since filters the sessions sayswho discovers; --session and --input name one file.',
     );
   }
-  if (session !== undefined) return { kind: 'file', path: session, harness: 'claude-code' };
-  if (input !== undefined) return { kind: 'file', path: input, harness: 'generic' };
-
   const projectsDir = claudeProjectsDir(io.env, args.values.get('--claude-dir'));
+  if (session !== undefined) return { kind: 'file', path: session, harness: 'claude-code', projectsDir };
+  if (input !== undefined) return { kind: 'file', path: input, harness: 'generic', projectsDir };
+
   const projectDir = resolve(io.cwd, args.values.get('--project') ?? '.');
   if (args.switches.has('--all') || since !== undefined) {
     return {
@@ -254,23 +269,72 @@ function hasNoRecords(report: SessionReport): boolean {
   return session.startedAt === null && session.cwd === null && session.versions.length === 0 && report.prompts.length === 0;
 }
 
+const CANDIDATES_SHOWN = 10;
+
+/**
+ * `--session` takes a file, or a session id (or its first characters) as the report card prints it. A value
+ * that names no file and could be an id is looked up across every project folder.
+ */
+async function resolveSessionPath(value: string, projectsDir: string, io: CliIo): Promise<string> {
+  const path = resolve(io.cwd, value);
+  if (existsSync(path) || !/^[\w-]+$/.test(value)) return path;
+  let files: SessionFile[];
+  try {
+    files = await discoverSessions({ projectsDir, projectDir: null, sinceMs: null });
+  } catch (error) {
+    // Without a Claude directory the value can only have been meant as a file: report it as one.
+    if (error instanceof SayswhoError) return path;
+    throw error;
+  }
+  const matches = files.filter((file) => file.sessionId.startsWith(value));
+  const [only] = matches;
+  if (only !== undefined && matches.length === 1) return only.path;
+  if (only === undefined) {
+    throw new SayswhoError(
+      'not-found',
+      `no file and no session id starting with "${value}"`,
+      `Looked in ${io.cwd} and ${projectsDir}. Pass a .jsonl path, or a session id from "sayswho --all".`,
+    );
+  }
+  const shown = matches.slice(0, CANDIDATES_SHOWN).map((file) => `${file.sessionId}  ${file.path}`);
+  if (matches.length > shown.length) shown.push(`and ${matches.length - shown.length} more`);
+  throw new SayswhoError(
+    'usage',
+    `session id "${value}" matches ${matches.length} sessions`,
+    ['Give more of the id, or the file:', ...shown].join('\n  '),
+  );
+}
+
+function isZeroBytes(path: string): boolean {
+  try {
+    return statSync(path).size === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Reads the file named by `--session` or `--input`, pointing at the other flag when the file is the other format. */
-async function analyzeGivenFile(path: string, harness: Harness, io: CliIo): Promise<SessionReport> {
+async function analyzeGivenFile(given: string, harness: Harness, projectsDir: string, io: CliIo): Promise<SessionReport> {
+  const path = harness === 'claude-code' ? await resolveSessionPath(given, projectsDir, io) : resolve(io.cwd, given);
   const looksLikeSessionLog = /\.jsonl$/i.test(path);
   let report: SessionReport;
   try {
-    report = await analyzeFile(resolve(io.cwd, path), harness);
+    report = await analyzeFile(path, harness);
   } catch (error) {
     if (error instanceof SayswhoError && harness === 'generic' && looksLikeSessionLog && !error.message.startsWith('cannot read ')) {
-      throw new SayswhoError(error.code, error.message, `This looks like a Claude Code session log; pass it with --session ${path}`);
+      throw new SayswhoError(error.code, error.message, `This looks like a Claude Code session log; pass it with --session ${given}`);
     }
     throw error;
   }
-  if (harness === 'claude-code' && !looksLikeSessionLog && hasNoRecords(report)) {
+  // A session that was opened and closed with nothing typed is an empty file, and reads as a session with no
+  // claims. Any other file without a single session record is some other tool's output.
+  if (harness === 'claude-code' && hasNoRecords(report) && !(looksLikeSessionLog && isZeroBytes(path))) {
     throw new SayswhoError(
       'input',
-      `cannot read ${path}: it holds no Claude Code session records`,
-      `If it is a generic JSON transcript, pass it with --input ${path}`,
+      `cannot read ${given}: it holds no Claude Code session records`,
+      looksLikeSessionLog
+        ? 'A Claude Code log has user and assistant records with a sessionId; this file has none.'
+        : `If it is a generic JSON transcript, pass it with --input ${given}`,
     );
   }
   return report;
@@ -326,7 +390,7 @@ async function buildDocument(scope: Scope, io: CliIo): Promise<OutputDocument> {
       return document('ledger', reports, aggregate(reports));
     }
     case 'file':
-      return document('ledger', [await analyzeGivenFile(scope.path, scope.harness, io)], null);
+      return document('ledger', [await analyzeGivenFile(scope.path, scope.harness, scope.projectsDir, io)], null);
     case 'latest': {
       const [latest] = await discoverSessions({ projectsDir: scope.projectsDir, projectDir: scope.projectDir, sinceMs: null });
       if (latest === undefined) {
@@ -380,7 +444,7 @@ function writeReport(text: string, out: string, io: CliIo): void {
 }
 
 async function run(argv: string[], io: CliIo): Promise<number> {
-  const args = parseArgs(argv);
+  const args = parseArgs(argv, io.cwd);
   if (args === 'help') {
     io.stdout(HELP);
     return EXIT_OK;
