@@ -76,7 +76,7 @@ var TYPE_FIRST = /^\{"type":"([a-z-]+)"/;
 var READ_TYPES = /* @__PURE__ */ new Set(["user", "assistant", "attachment", "system", "ai-title"]);
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 var EXIT_CODE = /^Exit code (\d+)/;
-var STALE_READ_NOTE = /\[This command modified \d+ files? you've previously read: (.+)\. Call Read before editing\.\]\s*$/;
+var STALE_READ_NOTE = /\[This command modified (\d+) files? you've previously read: (.+)\. Call Read before editing\.\]\s*$/;
 var HARNESS_TEXT_PREFIXES = [
   "<task-notification>",
   "<system-reminder>",
@@ -109,6 +109,11 @@ var SessionBuilder = class {
   events = [];
   seenUuids = /* @__PURE__ */ new Set();
   pending = /* @__PURE__ */ new Map();
+  /**
+   * The command whose result said it modified N files, until the next record that is not a file-changed notice.
+   * The notices that follow it directly report that command's own writes, at most N of them.
+   */
+  noticeRun = null;
   messages = /* @__PURE__ */ new Map();
   keepOutput;
   sessionId = null;
@@ -192,6 +197,7 @@ var SessionBuilder = class {
     }
   }
   assistant(rec, seq, timestamp) {
+    this.noticeRun = null;
     const message = rec.message;
     if (!isObject(message) || message.model === "<synthetic>") return;
     const messageId = message.id;
@@ -223,6 +229,7 @@ var SessionBuilder = class {
     }
   }
   user(rec, seq, timestamp) {
+    this.noticeRun = null;
     const content = isObject(rec.message) ? rec.message.content : void 0;
     const results = Array.isArray(content) ? content.filter((block) => isObject(block) && block.type === "tool_result") : [];
     if (results.length > 0) {
@@ -266,6 +273,8 @@ var SessionBuilder = class {
         benignNonZero: typeof tur.returnCodeInterpretation === "string",
         harnessFailureFlag: stringOrNull(tur.hiddenRunFailure)
       });
+      const note = STALE_READ_NOTE.exec(text);
+      if (note !== null) this.noticeRun = { seq, budget: Number(note[1]) };
       for (const path of shellEditPaths(tur, text)) {
         this.events.push({ kind: "edit", seq, timestamp, path: absolutise(path, tool.cwd), source: "shell" });
       }
@@ -282,7 +291,13 @@ var SessionBuilder = class {
       this.events.push({ kind: "prompt", seq, timestamp });
     } else if (attachment.type === "edited_text_file" && typeof attachment.filename === "string") {
       const path = absolutise(attachment.filename, stringOrNull(rec.cwd));
-      this.events.push({ kind: "edit", seq, timestamp, path, source: "external" });
+      const own = this.noticeRun;
+      if (own !== null && own.budget > 0) {
+        own.budget -= 1;
+        this.events.push({ kind: "edit", seq: own.seq, timestamp, path, source: "shell" });
+      } else {
+        this.events.push({ kind: "edit", seq, timestamp, path, source: "external" });
+      }
     }
   }
 };
@@ -310,7 +325,7 @@ function shellEditPaths(tur, text) {
   if (paths.size === 0) {
     const note = STALE_READ_NOTE.exec(text);
     if (note !== null) {
-      for (const path of note[1].split(", ")) paths.add(path);
+      for (const path of note[2].split(", ")) paths.add(path);
     }
   }
   return [...paths];
@@ -1924,6 +1939,7 @@ function analyzeCommand(command) {
       directory = nextDirectory(directory, words);
     } else {
       for (const path of [...writesOf(simple), ...redirectTargets(simple.redirects)]) {
+        if (!isResolvable(path)) continue;
         if (path.startsWith("/") || path.startsWith("~") || directory === "") writes.push(path);
         else if (directory !== null) writes.push(posix.join(directory, path));
       }
@@ -1981,7 +1997,8 @@ var IRRELEVANT_EXTENSIONS = /* @__PURE__ */ new Set([
   ".db-wal",
   ".db-shm",
   ".sqlite",
-  ".sqlite3"
+  ".sqlite3",
+  ".egg-info"
 ]);
 var IRRELEVANT_BASE_NAMES = /* @__PURE__ */ new Set(["license", "changelog", "readme", "notice", "authors", ".gitignore"]);
 var IRRELEVANT_PREFIXES = ["/tmp/", "/var/tmp/", "/private/tmp/", "/dev/"];
@@ -2473,11 +2490,13 @@ function explain(reason, kind, run3, unrecognised) {
     case "edits-after-failed-run":
       return `The last readable ${label} run failed, but relevant edits followed it and no later run can be read.`;
     case "working-tree-changed":
-      return `The last ${label} run passed; a later command (git, or a fixer run on the whole tree) changed the working tree, and the log does not say which files.`;
+      return `The last ${label} run passed; a later command (git, a fixer run on the whole tree, or a recursive delete of a directory) changed the working tree, and the log does not say which files.`;
     case "unrecognised-later-run":
       return `The last recognised ${label} run predates later edits, but a later command that sayswho does not recognise printed a ${KIND_WORD[kind]} result.`;
   }
 }
+var REMOVES_TREE = /(?:^|[\s;&|(])rm\s+(?:-\w+\s+)*-[a-zA-Z]*[rR]/;
+var NAMED_DIRECTORY = /(?:\bcd|--prefix|-C|--cwd|--dir|--root)[\s=]+(?:"(\/[^"]+)"|'(\/[^']+)'|(\/[^\s"';&|)]+))/g;
 function collectRuns(runEvents) {
   return runEvents.flatMap(
     (run3) => assessRun(run3).map((assessment) => ({ ...assessment, seq: run3.seq, timestamp: run3.timestamp, command: run3.command }))
@@ -2490,15 +2509,26 @@ function collectEdits(session) {
     const key = `${edit2.seq}\0${edit2.path}`;
     if (seen.has(key)) return;
     seen.add(key);
-    edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path, session.meta.cwd) });
+    edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path, session.meta.cwd) && inWorkRoot(edit2.path) });
   };
+  const workRoots = /* @__PURE__ */ new Set();
+  const inWorkRoot = (path) => workRoots.size === 0 || !path.startsWith("/") || [...workRoots].some((dir) => path === dir || path.startsWith(dir === "/" ? dir : `${dir}/`));
   const shell = [];
+  const root = session.meta.cwd === null ? null : resolve3(session.meta.cwd);
+  if (root !== null) workRoots.add(root);
   const runSeqs = [];
   for (const event of session.events) {
     if (event.kind !== "run") continue;
     runSeqs.push(event.seq);
-    for (const written of analyzeCommand(event.command).writes) {
-      const path = event.cwd === null ? written : resolve3(event.cwd, written);
+    const removesTree = REMOVES_TREE.test(event.command);
+    const analysis = analyzeCommand(event.command);
+    if (root !== null && analysis.invocations.length > 0) {
+      if (event.cwd !== null) workRoots.add(resolve3(event.cwd));
+      for (const named of event.command.matchAll(NAMED_DIRECTORY)) workRoots.add(resolve3(named[1] ?? named[2] ?? named[3]));
+    }
+    for (const written of analysis.writes) {
+      let path = event.cwd === null ? written : resolve3(event.cwd, written);
+      if (removesTree && root !== null && !/\.[^./]+$/.test(path) && isRelevantEdit(path, session.meta.cwd)) path = root;
       shell.push({ seq: event.seq, timestamp: event.timestamp, path, source: "shell" });
     }
   }
@@ -2560,8 +2590,8 @@ function unknownReason(run3) {
   return run3.unknownReason ?? "status-masked";
 }
 function printsResult(kind, run3) {
-  const program = programOf(run3.command);
-  if (program === null || NEVER_A_RUNNER.has(program)) return false;
+  const programs = run3.command.split(/&&|\|\||[;|\n]/).map(programOf);
+  if (!programs.some((program) => program !== null && !NEVER_A_RUNNER.has(program))) return false;
   const lines = outputLines(run3.output);
   return PARSERS.some(
     ({ runner, parse: parse3 }) => RUNNERS.some((spec) => spec.id === runner && spec.kinds.includes(kind)) && parse3(lines, { filters: [], delegated: true }) !== null
@@ -2702,7 +2732,7 @@ function aggregate(reports, unreadable = []) {
 // src/pipeline.ts
 var LOCAL_SCRIPT = /^(?:\w+=\S*\s+)*(?:(?:bash|sh|zsh)\s+)?(?:\.\/[\w.@+-]+|[\w.@+-]+(?:\/[\w.@+-]+)+)(?:\s|$)|^just\s/;
 function keepOutput(command) {
-  return isRunnerCommand(command) || LOCAL_SCRIPT.test(command.trim());
+  return isRunnerCommand(command) || command.split(/&&|\|\||[;\n]/).some((segment) => LOCAL_SCRIPT.test(segment.trim()));
 }
 async function analyzeFile(path, harness) {
   const session = harness === "generic" ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput });
