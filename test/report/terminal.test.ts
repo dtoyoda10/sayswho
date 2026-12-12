@@ -224,7 +224,7 @@ describe('report card', () => {
     const output = renderTerminal(document({ mode: 'card', sessions: [], card }), plain);
     expect(output).toContain('4 sessions scanned, 4 with claims, 1 unreadable');
     expect(output.split('\n').filter((line) => line.endsWith('2 unproven'))).toHaveLength(10);
-    expect(output).toContain('  +3 more');
+    expect(output).toContain('  +3 more (add --format json for the full list)');
   });
 
   test('percentages are rounded shares of all claims', () => {
