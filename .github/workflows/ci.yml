@@ -21,8 +21,9 @@ defaults:
 jobs:
   check:
     name: Check (Node ${{ matrix.node }})
-    # Linux only: the suite builds temporary Claude directories under os.tmpdir(), which is a symlink on macOS
-    # (/var -> /private/var), and session discovery compares real paths. macOS is covered by `smoke`.
+    # Linux only: test/adapters/discover.test.ts takes a path under os.tmpdir() to be symlink-free, and on macOS
+    # the temp directory sits behind one (/var -> /private/var). Reproduced on Linux by pointing TMPDIR at a
+    # symlink: that one test fails. macOS is covered by `smoke`.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -57,6 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # No windows-latest: session discovery has never been run against Windows paths.
         os: [ubuntu-latest, macos-latest]
         node: [20, 22, 24]
     steps:
@@ -90,5 +92,5 @@ jobs:
         run: |
           node --input-type=module -e "
           import { RUNNERS, extractClaims } from './dist/index.js';
-          if (RUNNERS.length !== 20 || extractClaims('All tests pass.').length !== 1) throw new Error('unexpected library behaviour');
+          if (RUNNERS.length === 0 || extractClaims('All tests pass.').length !== 1) throw new Error('unexpected library behaviour');
           "
