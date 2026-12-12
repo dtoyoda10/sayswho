@@ -15,7 +15,7 @@ A **report card** adds up the claims of many sessions.
 |---|---|
 | `--all` | Read every project folder under the Claude directory and print a report card. |
 | `--since <N>d\|<N>h\|<YYYY-MM-DD>` | Keep sessions whose file was modified at or after that instant. Prints a report card, for the current directory unless `--all` is given. |
-| `--session <file>` | Read this Claude Code `.jsonl` session file and print its ledger. |
+| `--session <file\|id>` | Read this Claude Code `.jsonl` session file, or the session whose id starts with the value (the 8 characters the report card prints), and print its ledger. |
 | `--input <file>` | Read a [generic JSON transcript](generic-input.md) and print its ledger. |
 | `--project <dir>` | Look up sessions for `<dir>` instead of the current directory. The directory does not have to exist. |
 | `--claude-dir <dir>` | Claude directory. Default: `$CLAUDE_CONFIG_DIR`, else `~/.claude`. Sessions are read from `<dir>/projects`. |
@@ -45,6 +45,25 @@ Flags take their value as `--flag value` or `--flag=value`.
 | `json` | One document with `tool`, `version`, `schema`, `mode`, `redacted`, `sessions` and `card`. It carries no generation timestamp: the same input gives the same bytes. |
 | `markdown` | An evidence block for a pull request description: one table row per claim. |
 | `html` | One self-contained file with a timeline of claims, runs and edits per session. Inline CSS, no JavaScript, nothing loaded from the network. |
+
+### The JSON document
+
+```
+tool, version, schema, mode, redacted, sessions[], card
+```
+
+- `mode` is `ledger` or `card`; `schema` is `1`; `redacted` is `true` when `--redact` was given.
+- Each entry of `sessions` has `session` (id, path, harness, cwd, title, versions, startedAt, endedAt,
+  lineCount, skippedLines), `claims`, `runs`, `edits`, `prompts` and `totals`.
+- Each claim has `id`, `kind`, `sentence`, `patternId`, `seq`, `timestamp`, `verdict`, `reason`, `explanation`,
+  `run` (the run the verdict rests on, or `null`) and `editsAfter`.
+- `card` is `null` for a single session. Otherwise it has `sessionsScanned`, `sessionsWithClaims`, `unreadable`,
+  `claims`, `totals`, `byKind`, `unprovenReasons` (every reason code, zero-filled) and `sessions`.
+- `sayswho demo --format json` holds both: the four sessions and the card.
+
+The types are declared in [`src/types.ts`](../src/types.ts).
+
+In report-card mode the Markdown format prints the totals, the "By claim" table and the "Why UNPROVEN" list.
 
 ## Colour
 
