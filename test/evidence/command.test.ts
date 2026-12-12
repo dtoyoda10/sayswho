@@ -180,6 +180,15 @@ describe('segmentation, masks and filters', () => {
     ['npm test;', [], []],
     ['npm test &', ['background'], []],
     ['npm test | tail -5; echo done', ['pipe', 'semicolon'], ['tail']],
+    ['npm test && echo ok', [], []],
+    ['npm test && echo ok; echo done', ['semicolon'], []],
+    ['npm test && git status --short | head -3; echo done', ['semicolon'], []],
+    ['npm test && echo ok || echo failed', ['or-fallback'], []],
+    ['npm test && echo ok &', ['background'], []],
+    ['npm test && (cd web; ls)', [], []],
+    ['npm test && (cd web; ls); echo done', ['semicolon'], []],
+    ['(npm test && echo ok); echo done', ['semicolon'], []],
+    ['(npm test && echo ok; echo done)', ['semicolon'], []],
     ['npm test 2>&1 | tail -5 || true', ['pipe', 'or-fallback'], ['tail']],
     ['set -o pipefail; npm test | tail -5', [], ['tail']],
     ['set -euo pipefail && npm test | tail -5', [], ['tail']],
@@ -245,6 +254,8 @@ describe('writes', () => {
     ['cat <<EOF > src/gen.ts\nexport const a = 1 > 0;\nEOF', ['src/gen.ts']],
     ['echo a > x.ts; echo b > x.ts', ['x.ts']],
     ['cat src/a.ts', []],
+    ['node scripts/probe.mjs > "$OUT/steps.json"', []],
+    ['echo x > ${TMPDIR}/a.ts; echo y | tee "$(mktemp)" src/b.ts', ['src/b.ts']],
   ])('%j -> %j', (command, writes) => {
     expect(analyzeCommand(command).writes).toEqual(writes);
   });

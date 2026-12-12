@@ -18,7 +18,9 @@ For each closing message of a turn, sayswho takes every [claim](claims.md) in it
 - **Matching runs**: shell commands recognised as a [runner](runners.md) of the claimed kind (tests, build, lint,
   typecheck). Each run is `passed`, `failed` or `unknown`.
 - **Relevant edits**: file changes made by the edit tools, by shell commands that write files (`sed -i`,
-  redirects, `tee`) and changes the harness noticed from outside.
+  redirects, `tee`) and changes the harness noticed from outside. A shell write whose target starts with a
+  variable or command substitution (`> "$OUT/report.json"`) is not counted, because the log does not say
+  where it went.
 
 An edit counts as "after" a run only when it comes later in the log. A file changed by the same command as the
 run is not after it.
