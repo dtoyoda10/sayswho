@@ -10,10 +10,10 @@ Measured accuracy on a hand-labelled corpus is in [claim-accuracy.md](claim-accu
 
 | Kind | Examples |
 |---|---|
-| tests | "All 212 tests pass." · "The full test suite passes." · "212/212 tests passing." · "48 passed, 0 failed." · "`npm test` passes." |
+| tests | "All 212 tests pass." · "The full test suite passes." · "212/212 tests passing." · "48 passed, 0 failed." · "`npm test` passes." · "Tests: 12 passed" (a label line; not when it carries a non-zero failure count) |
 | build | "The build succeeds." · "It compiles cleanly." · "`npm run build` succeeds." |
 | lint | "Lint is clean." · "ESLint passes." · "No lint errors." |
-| typecheck | "Typecheck is clean." · "tsc passes." · "No type errors." |
+| typecheck | "Typecheck is clean." · "tsc passes." · "No type errors." · "No TypeScript errors." · "tsc reports no errors." |
 
 One sentence can carry several claims: "All 212 tests pass and lint is clean." is a tests claim and a lint
 claim, and "Tests, lint and typecheck all pass." is three.

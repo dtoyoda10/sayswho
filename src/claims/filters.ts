@@ -98,7 +98,7 @@ const IMPERATIVE = /^(?:run|verify|check|confirm|try|re-run|rerun|execute|use)\b
 /** "0 failed", "no lint errors", "without any warnings": the words of failure used to say there is none. */
 const BENIGN_ABSENCE = new RegExp(
   String.raw`\b(?:0|no|zero|without(?: any)?) ` +
-    String.raw`(?:(?:test|lint|linting|linter|eslint|ruff|type|type ?check|type-check|build|compile|compilation|new) )?` +
+    String.raw`(?:(?:test|lint|linting|linter|eslint|ruff|type|type ?check|type-check|typescript|tsc|mypy|pyright|build|compile|compilation|new) )?` +
     String.raw`(?:failures?|failed|failing|errors?|warnings?|issues?|problems?|regressions?)\b`,
   'gi',
 );

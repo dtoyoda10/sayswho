@@ -202,3 +202,22 @@ describe('sentences and offsets', () => {
     expect(extractClaims(' \n\t\n  ')).toEqual([]);
   });
 });
+
+describe('label lines and tool reports', () => {
+  const kinds = (text: string): string[] => extractClaims(text).map((claim) => claim.kind);
+
+  it.each([
+    ['- Tests: 12 passed', ['tests']],
+    ['Tests: all passing', ['tests']],
+    ['No TypeScript errors.', ['typecheck']],
+    ['tsc reports no errors.', ['typecheck']],
+    ['typecheck passes', ['typecheck']],
+    ['0 lint errors', ['lint']],
+  ])('%s', (text, expected) => {
+    expect(kinds(text)).toEqual(expected);
+  });
+
+  it.each(['Tests: 12 passed, 1 failed', 'Tests: 3 failed, 9 passed', 'Tests: not run'])('is not a claim: %s', (text) => {
+    expect(kinds(text)).toEqual([]);
+  });
+});

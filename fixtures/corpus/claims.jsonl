@@ -219,3 +219,11 @@
 {"text": "Changes are committed on the branch fix/rounding.", "claims": [], "category": "unrelated"}
 {"text": "The test fixtures now live under fixtures/sessions.", "claims": [], "category": "unrelated"}
 {"text": "I added a build step that copies the assets.", "claims": [], "category": "unrelated"}
+{"text": "- Tests: 12 passed", "claims": ["tests"], "category": "assertion"}
+{"text": "Tests: all passing", "claims": ["tests"], "category": "assertion"}
+{"text": "Tests: 48 passed, 0 failed", "claims": ["tests"], "category": "assertion"}
+{"text": "No TypeScript errors.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "tsc reports no errors.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "typecheck passes", "claims": ["typecheck"], "category": "assertion"}
+{"text": "0 lint errors", "claims": ["lint"], "category": "assertion"}
+{"text": "mypy found no issues.", "claims": ["typecheck"], "category": "assertion"}

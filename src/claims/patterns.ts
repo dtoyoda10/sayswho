@@ -79,6 +79,15 @@ const SINGLE_KIND_PATTERNS: readonly SingleKindPattern[] = [
     ),
   },
   {
+    id: 'tests.label',
+    kind: 'tests',
+    // A report line: "Tests: 12 passed", "- Tests: all passing". A failure count on the same line is not a claim.
+    locate: (sentence) =>
+      /\b[1-9]\d* (?:fail|error)/i.test(sentence)
+        ? -1
+        : sentence.search(/^(?:[-*•]\s*)?\**tests?\**:\**\s*(?:all\s+(?:\d+\s+)?(?:pass(?:ing|ed)?|green)|\d+\s+pass(?:ed|ing))\b/i),
+  },
+  {
     id: 'build.succeeds',
     kind: 'build',
     locate: anyOf(
@@ -108,6 +117,8 @@ const SINGLE_KIND_PATTERNS: readonly SingleKindPattern[] = [
         'i',
       ),
       /\b(?:no|0|zero) type ?(?:check )?errors?\b/i,
+      /\b(?:no|0|zero) (?:typescript|tsc|mypy|pyright) errors?\b/i,
+      /\b(?:tsc|mypy|pyright)(?:\s+--?[\w-]+)*\s+(?:reports?|reported|shows?|finds?|found)\s+(?:no|0|zero)\s+(?:errors?|issues?)\b/i,
       /\btype ?checks (?:cleanly|successfully|fine)\b/i,
     ),
   },
