@@ -1,15 +1,20 @@
 import { main } from './cli.js';
-import { EXIT_INTERNAL } from './types.js';
+import { EXIT_INTERNAL, EXIT_USAGE } from './types.js';
 
 // A reader that stops early (`sayswho --all | head`) closes the pipe. That is its choice, not a crash.
 let outputFailed = false;
-const onStreamError = (error: NodeJS.ErrnoException): void => {
+process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+  if (error.code === 'EPIPE' || outputFailed) return;
+  outputFailed = true;
+  // A full disk or a quota behind `> file` is the user's to fix, like a failed `--out`: say so, same exit code.
+  process.exitCode = EXIT_USAGE;
+  process.stderr.write(`sayswho: cannot write the report to stdout: ${error.message}\n`);
+});
+process.stderr.on('error', (error: NodeJS.ErrnoException) => {
   if (error.code === 'EPIPE' || outputFailed) return;
   outputFailed = true;
   process.exitCode = EXIT_INTERNAL;
-};
-process.stdout.on('error', onStreamError);
-process.stderr.on('error', onStreamError);
+});
 
 function fail(message: string): never {
   process.stderr.write(`sayswho: ${message}\n`);

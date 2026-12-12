@@ -1,4 +1,4 @@
-import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -130,5 +130,41 @@ describe('discoverSessions', () => {
       'd4a1b2c3-0000-4000-8000-000000000004',
     ]);
     expect(files.every((file) => file.projectFolder === '-home-dev-acme-api')).toBe(true);
+  });
+});
+
+// Root reads any directory, so the permission cases cannot be staged under it.
+describe.skipIf(process.getuid?.() === 0)('directories that cannot be listed', () => {
+  it('reports an unreadable projects directory as an input error', async () => {
+    const projectsDir = join(root, 'locked', 'projects');
+    session(projectsDir, '-w', 'a', '/w', 1_000);
+    chmodSync(projectsDir, 0o000);
+    try {
+      await expect(discoverSessions({ projectsDir, projectDir: null, sinceMs: null })).rejects.toMatchObject({
+        code: 'input',
+        message: `cannot read ${projectsDir}: permission denied`,
+        hint: 'Check the directory permissions, or pass --claude-dir.',
+      });
+    } finally {
+      chmodSync(projectsDir, 0o755);
+    }
+  });
+
+  it('reports the project folder that was asked for, and passes over it in a scan of every project', async () => {
+    const projectsDir = join(root, 'locked-folder', 'projects');
+    session(projectsDir, '-w', 'a', '/w', 1_000);
+    session(projectsDir, '-ok', 'b', '/ok', 2_000);
+    const folder = join(projectsDir, '-w');
+    chmodSync(folder, 0o000);
+    try {
+      await expect(discoverSessions({ projectsDir, projectDir: '/w', sinceMs: null })).rejects.toMatchObject({
+        code: 'input',
+        message: `cannot read ${folder}: permission denied`,
+      });
+      const all = await discoverSessions({ projectsDir, projectDir: null, sinceMs: null });
+      expect(all.map((file) => file.sessionId)).toEqual(['b']);
+    } finally {
+      chmodSync(folder, 0o755);
+    }
   });
 });

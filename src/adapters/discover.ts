@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { SayswhoError } from '../errors.js';
+import { cannotRead } from './read-error.js';
 import type { DiscoverQuery, Environment, SessionFile } from '../types.js';
 
 /** How far into a session file the first `cwd` is looked for before the folder name is trusted. */
@@ -28,13 +29,25 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
-/** Session files directly inside one project folder. Subagent transcripts live one level down and are not listed. */
-async function sessionFilesIn(projectsDir: string, projectFolder: string): Promise<SessionFile[]> {
+const PERMISSION_HINT = 'Check the directory permissions, or pass --claude-dir.';
+
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * Session files directly inside one project folder. Subagent transcripts live one level down and are not listed.
+ * A folder that exists but cannot be listed is an error when it is the one asked for (`strict`), and is passed
+ * over in a scan of every project.
+ */
+async function sessionFilesIn(projectsDir: string, projectFolder: string, strict: boolean): Promise<SessionFile[]> {
   const folder = join(projectsDir, projectFolder);
   let names: string[];
   try {
     names = await readdir(folder);
-  } catch {
+  } catch (error) {
+    if (strict && !isMissing(error)) throw cannotRead(folder, error, PERMISSION_HINT);
     return [];
   }
   const files: SessionFile[] = [];
@@ -114,10 +127,12 @@ export async function discoverSessions(query: DiscoverQuery): Promise<SessionFil
 
   const found: SessionFile[] = [];
   if (projectDir === null) {
-    const entries = await readdir(projectsDir, { withFileTypes: true });
+    const entries = await readdir(projectsDir, { withFileTypes: true }).catch((error: unknown) => {
+      throw cannotRead(projectsDir, error, PERMISSION_HINT);
+    });
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      found.push(...(await sessionFilesIn(projectsDir, entry.name)).filter(recentEnough));
+      found.push(...(await sessionFilesIn(projectsDir, entry.name, false)).filter(recentEnough));
     }
   } else {
     // The folder name is lossy (`/a/b-c` and `/a/b_c` collide), so each candidate must confirm its own cwd.
@@ -126,7 +141,7 @@ export async function discoverSessions(query: DiscoverQuery): Promise<SessionFil
     if (real !== null) targets.add(real);
     const folders = new Set([...targets].map(encodeProjectFolder));
     for (const folder of folders) {
-      for (const file of (await sessionFilesIn(projectsDir, folder)).filter(recentEnough)) {
+      for (const file of (await sessionFilesIn(projectsDir, folder, true)).filter(recentEnough)) {
         const cwd = await firstCwd(file.path);
         if (cwd === null || targets.has(cwd)) found.push(file);
       }

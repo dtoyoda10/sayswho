@@ -431,3 +431,19 @@ describe('edits', () => {
     expect(edits(session.events)).toEqual([[1, 'external', `${CWD}/src/price.ts`]]);
   });
 });
+
+describe('inline subagent records', () => {
+  it('keeps a subagent report out of the closing messages but keeps its runs', async () => {
+    const session = await read([
+      human('fix it'),
+      assistant('msg_side', 'tool_use', toolUse('toolu_side', 'Bash', { command: 'npx vitest run' }), '09:00:01', {
+        isSidechain: true,
+      }),
+      toolResult('toolu_side', ' Tests  3 passed (3)', { extra: { isSidechain: true } }),
+      assistant('msg_report', 'end_turn', text('Subagent report: all tests pass.'), '09:00:04', { isSidechain: true }),
+      assistant('msg_final', 'end_turn', text('Done.'), '09:00:05'),
+    ]);
+    expect(ofKind(session.events, 'message').map((message) => message.text)).toEqual(['Done.']);
+    expect(ofKind(session.events, 'run').map((run) => run.command)).toEqual(['npx vitest run']);
+  });
+});

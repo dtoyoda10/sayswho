@@ -178,6 +178,8 @@ class SessionBuilder {
     const block = Array.isArray(message.content) ? message.content[0] : undefined;
     if (!isObject(block)) return;
     if (block.type === 'text' && typeof block.text === 'string') {
+      // A subagent's report goes to the parent agent, not to the user. Its runs and edits below still count.
+      if (rec.isSidechain === true) return;
       // Every record of a message repeats its stop_reason, so narration of tool-calling messages is never kept.
       if (open.stopReason !== null && open.stopReason !== 'end_turn') return;
       const index = typeof rec.apiBlockIndex === 'number' ? rec.apiBlockIndex : arrival;
