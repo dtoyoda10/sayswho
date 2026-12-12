@@ -43,10 +43,10 @@ var EXIT_INTERNAL = 3;
 var SayswhoError = class extends Error {
   code;
   hint;
-  constructor(code, message, hint) {
+  constructor(code2, message, hint) {
     super(message);
     this.name = "SayswhoError";
-    this.code = code;
+    this.code = code2;
     this.hint = hint;
   }
 };
@@ -56,119 +56,3180 @@ var VERSION = "0.1.0";
 var OBSERVED_CLAUDE_CODE_VERSIONS = { from: "2.1.314", to: "2.1.341" };
 
 // src/adapters/claude-code.ts
+import { createReadStream } from "node:fs";
+import { basename, extname, resolve } from "node:path";
+import { createInterface } from "node:readline";
+
+// src/adapters/read-error.ts
+function cannotRead(path, error, hint) {
+  const raw = error instanceof Error ? error.message : String(error);
+  const reason = raw.replace(/^[A-Z][A-Z0-9_]*: /, "").replace(/, [a-z]+(?: '.*')?$/, "");
+  return new SayswhoError("input", `cannot read ${path}: ${reason}`, hint);
+}
+
+// src/adapters/claude-code.ts
+var TYPE_FIRST = /^\{"type":"([a-z-]+)"/;
+var READ_TYPES = /* @__PURE__ */ new Set(["user", "assistant", "attachment", "system", "ai-title"]);
+var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+var EXIT_CODE = /^Exit code (\d+)/;
+var STALE_READ_NOTE = /\[This command modified \d+ files? you've previously read: (.+)\. Call Read before editing\.\]\s*$/;
+var HARNESS_TEXT_PREFIXES = [
+  "<task-notification>",
+  "<system-reminder>",
+  "<local-command",
+  "<command-name>",
+  "[Request interrupted",
+  "<bash-"
+];
+function isObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function stringOrNull(value) {
+  return typeof value === "string" ? value : null;
+}
+function flattenText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const item of content) {
+    if (isObject(item) && item.type === "text" && typeof item.text === "string") parts.push(item.text);
+  }
+  return parts.join("\n");
+}
+function originKind(holder) {
+  if (holder.origin === void 0 || holder.origin === null) return void 0;
+  return isObject(holder.origin) ? stringOrNull(holder.origin.kind) : null;
+}
+var SessionBuilder = class {
+  meta;
+  events = [];
+  seenUuids = /* @__PURE__ */ new Set();
+  pending = /* @__PURE__ */ new Map();
+  messages = /* @__PURE__ */ new Map();
+  keepOutput;
+  sessionId = null;
+  recognisedLines = 0;
+  genericDocument = false;
+  constructor(path, options) {
+    this.keepOutput = options.keepOutput ?? (() => true);
+    this.meta = {
+      id: basename(path, extname(path)),
+      path: resolve(path),
+      harness: "claude-code",
+      cwd: null,
+      title: null,
+      versions: [],
+      startedAt: null,
+      endedAt: null,
+      lineCount: 0,
+      skippedLines: 0
+    };
+  }
+  line(line) {
+    const seq = this.meta.lineCount++;
+    const typeFirst = TYPE_FIRST.exec(line);
+    if (typeFirst !== null && !READ_TYPES.has(typeFirst[1])) {
+      this.recognisedLines++;
+      return;
+    }
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      this.meta.skippedLines++;
+      return;
+    }
+    if (!isObject(rec)) return;
+    this.recognisedLines++;
+    if (seq === 0 && rec.sayswho !== void 0 && Array.isArray(rec.events)) this.genericDocument = true;
+    const type = rec.type;
+    if (type === "ai-title") {
+      if (typeof rec.aiTitle === "string") this.meta.title = rec.aiTitle;
+      return;
+    }
+    if (type !== "user" && type !== "assistant" && type !== "attachment" && type !== "system") return;
+    if (typeof rec.uuid === "string") {
+      if (this.seenUuids.has(rec.uuid)) return;
+      this.seenUuids.add(rec.uuid);
+    }
+    const timestamp = stringOrNull(rec.timestamp);
+    this.noteEnvelope(rec, timestamp);
+    if (type === "assistant") this.assistant(rec, seq, timestamp);
+    else if (type === "user") this.user(rec, seq, timestamp);
+    else if (type === "attachment") this.attachment(rec, seq, timestamp);
+  }
+  finish() {
+    if (this.genericDocument || this.recognisedLines === 0 && this.meta.skippedLines > 0) {
+      throw new SayswhoError(
+        "input",
+        `${this.meta.path} is not a Claude Code session log: no line holds a session record`,
+        "A generic JSON transcript is read with --input <file>, not --session."
+      );
+    }
+    for (const [messageId, message] of this.messages) {
+      if (message.stopReason !== "end_turn" || message.blocks.length === 0) continue;
+      const text = message.blocks.sort((a, b) => a.index - b.index).map((block) => block.text).join("\n\n");
+      this.events.push({ kind: "message", seq: message.seq, timestamp: message.timestamp, messageId, text });
+    }
+    this.events.sort((a, b) => a.seq - b.seq);
+    if (this.sessionId !== null) this.meta.id = this.sessionId;
+    return { meta: this.meta, events: this.events };
+  }
+  noteEnvelope(rec, timestamp) {
+    const meta = this.meta;
+    if (meta.cwd === null && typeof rec.cwd === "string") meta.cwd = rec.cwd;
+    if (this.sessionId === null && typeof rec.sessionId === "string" && rec.isSidechain !== true) {
+      this.sessionId = rec.sessionId;
+    }
+    if (typeof rec.version === "string" && !meta.versions.includes(rec.version)) meta.versions.push(rec.version);
+    if (timestamp !== null) {
+      meta.startedAt ??= timestamp;
+      meta.endedAt = timestamp;
+    }
+  }
+  assistant(rec, seq, timestamp) {
+    const message = rec.message;
+    if (!isObject(message) || message.model === "<synthetic>") return;
+    const messageId = message.id;
+    if (typeof messageId !== "string" || !messageId.startsWith("msg_")) return;
+    let open = this.messages.get(messageId);
+    if (open === void 0) {
+      open = { seq, timestamp, stopReason: null, records: 0, blocks: [] };
+      this.messages.set(messageId, open);
+    }
+    const arrival = open.records++;
+    if (typeof message.stop_reason === "string") open.stopReason = message.stop_reason;
+    const block = Array.isArray(message.content) ? message.content[0] : void 0;
+    if (!isObject(block)) return;
+    if (block.type === "text" && typeof block.text === "string") {
+      if (open.stopReason !== null && open.stopReason !== "end_turn") return;
+      const index = typeof rec.apiBlockIndex === "number" ? rec.apiBlockIndex : arrival;
+      open.blocks.push({ index, text: block.text });
+    } else if (block.type === "tool_use" && typeof block.id === "string") {
+      const input = isObject(block.input) ? block.input : {};
+      const name = typeof block.name === "string" ? block.name : "";
+      this.pending.set(block.id, {
+        name,
+        command: name === "Bash" ? String(input.command ?? "") : null,
+        runInBackground: input.run_in_background === true,
+        editPath: stringOrNull(input.file_path) ?? stringOrNull(input.notebook_path),
+        cwd: stringOrNull(rec.cwd)
+      });
+    }
+  }
+  user(rec, seq, timestamp) {
+    const content = isObject(rec.message) ? rec.message.content : void 0;
+    const results = Array.isArray(content) ? content.filter((block) => isObject(block) && block.type === "tool_result") : [];
+    if (results.length > 0) {
+      for (const block of results) this.toolResult(rec, block, seq, timestamp);
+      return;
+    }
+    const kind = originKind(rec);
+    const typedByHuman = kind === void 0 ? rec.toolUseResult === void 0 && rec.isMeta !== true && rec.isCompactSummary !== true && !startsWithHarnessText(flattenText(content)) : kind === "human";
+    if (typedByHuman) this.events.push({ kind: "prompt", seq, timestamp });
+  }
+  toolResult(rec, block, seq, timestamp) {
+    const toolUseId = block.tool_use_id;
+    if (typeof toolUseId !== "string") return;
+    const tool = this.pending.get(toolUseId);
+    if (tool === void 0) return;
+    this.pending.delete(toolUseId);
+    const text = flattenText(block.content);
+    const isError = block.is_error === true;
+    const exit = EXIT_CODE.exec(text);
+    const denied = rec.toolDenialKind !== void 0 && rec.toolDenialKind !== null || isError && tool.name === "Bash" && exit === null;
+    if (denied) {
+      this.events.push({ kind: "denied", seq, timestamp, toolName: tool.name, command: tool.command });
+      return;
+    }
+    if (tool.name === "Bash") {
+      const tur = isObject(rec.toolUseResult) ? rec.toolUseResult : {};
+      const command = tool.command ?? "";
+      this.events.push({
+        kind: "run",
+        seq,
+        timestamp,
+        toolUseId,
+        command,
+        cwd: tool.cwd,
+        output: this.keepOutput(command) ? text : "",
+        isError,
+        exitCode: isError && exit !== null ? Number(exit[1]) : null,
+        background: tool.runInBackground || typeof tur.backgroundTaskId === "string",
+        persisted: text.startsWith("<persisted-output>") || typeof tur.persistedOutputPath === "string",
+        exitStatusRecorded: true,
+        benignNonZero: typeof tur.returnCodeInterpretation === "string",
+        harnessFailureFlag: stringOrNull(tur.hiddenRunFailure)
+      });
+      for (const path of shellEditPaths(tur, text)) {
+        this.events.push({ kind: "edit", seq, timestamp, path: absolutise(path, tool.cwd), source: "shell" });
+      }
+      return;
+    }
+    if (EDIT_TOOLS.has(tool.name) && !isError && tool.editPath !== null) {
+      this.events.push({ kind: "edit", seq, timestamp, path: absolutise(tool.editPath, tool.cwd), source: "tool" });
+    }
+  }
+  attachment(rec, seq, timestamp) {
+    const attachment = rec.attachment;
+    if (!isObject(attachment)) return;
+    if (attachment.type === "queued_command" && originKind(attachment) === "human") {
+      this.events.push({ kind: "prompt", seq, timestamp });
+    } else if (attachment.type === "edited_text_file" && typeof attachment.filename === "string") {
+      const path = absolutise(attachment.filename, stringOrNull(rec.cwd));
+      this.events.push({ kind: "edit", seq, timestamp, path, source: "external" });
+    }
+  }
+};
+function startsWithHarnessText(text) {
+  return HARNESS_TEXT_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+function absolutise(path, cwd) {
+  return cwd === null ? path : resolve(cwd, path);
+}
+function shellEditPaths(tur, text) {
+  const paths = /* @__PURE__ */ new Set();
+  const diff = tur.bashEditDiff;
+  if (isObject(diff)) {
+    if (Array.isArray(diff.files)) {
+      for (const file of diff.files) {
+        if (isObject(file) && typeof file.filePath === "string") paths.add(file.filePath);
+      }
+    }
+    if (Array.isArray(diff.changedFiles)) {
+      for (const file of diff.changedFiles) {
+        if (typeof file === "string") paths.add(file);
+      }
+    }
+  }
+  if (paths.size === 0) {
+    const note = STALE_READ_NOTE.exec(text);
+    if (note !== null) {
+      for (const path of note[1].split(", ")) paths.add(path);
+    }
+  }
+  return [...paths];
+}
 function readClaudeSession(path, options = {}) {
-  void path;
-  void options;
-  throw new Error("not implemented");
+  return new Promise((resolvePromise, reject) => {
+    const builder = new SessionBuilder(path, options);
+    let failed = false;
+    const fail = (error) => {
+      if (failed) return;
+      failed = true;
+      lines.close();
+      reject(cannotRead(path, error));
+    };
+    const stream = createReadStream(path, { encoding: "utf8" });
+    stream.on("error", fail);
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    lines.on("error", fail);
+    lines.on("line", (line) => builder.line(line));
+    lines.on("close", () => {
+      if (failed) return;
+      try {
+        resolvePromise(builder.finish());
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
 }
 
 // src/adapters/discover.ts
+import { createReadStream as createReadStream2, realpathSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface as createInterface2 } from "node:readline";
+var CWD_PROBE_LINES = 200;
 function encodeProjectFolder(cwd) {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
 function claudeProjectsDir(env, override) {
-  void env;
-  void override;
-  throw new Error("not implemented");
+  const configured = env.CLAUDE_CONFIG_DIR;
+  return join(override ?? (configured ? configured : join(homedir(), ".claude")), "projects");
 }
-function discoverSessions(query) {
-  void query;
-  throw new Error("not implemented");
+async function isDirectory(path) {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+async function sessionFilesIn(projectsDir, projectFolder) {
+  const folder = join(projectsDir, projectFolder);
+  let names;
+  try {
+    names = await readdir(folder);
+  } catch {
+    return [];
+  }
+  const files = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const path = join(folder, name);
+    let info;
+    try {
+      info = await stat(path);
+    } catch {
+      continue;
+    }
+    if (!info.isFile()) continue;
+    files.push({
+      path,
+      sessionId: name.slice(0, -".jsonl".length),
+      projectFolder,
+      mtimeMs: info.mtimeMs,
+      sizeBytes: info.size
+    });
+  }
+  return files;
+}
+function firstCwd(path) {
+  return new Promise((resolvePromise) => {
+    let seen = 0;
+    let found = null;
+    const stop = () => {
+      lines.close();
+      stream.destroy();
+    };
+    const stream = createReadStream2(path, { encoding: "utf8" });
+    stream.on("error", stop);
+    const lines = createInterface2({ input: stream, crlfDelay: Infinity });
+    lines.on("error", stop);
+    lines.on("line", (line) => {
+      if (found !== null || seen >= CWD_PROBE_LINES) return;
+      seen++;
+      if (line.includes('"cwd"')) {
+        try {
+          const rec = JSON.parse(line);
+          if (typeof rec === "object" && rec !== null && typeof rec.cwd === "string") {
+            found = rec.cwd;
+          }
+        } catch {
+        }
+      }
+      if (found !== null || seen >= CWD_PROBE_LINES) stop();
+    });
+    lines.on("close", () => resolvePromise(found));
+  });
+}
+function realPathOf(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return null;
+  }
+}
+async function discoverSessions(query) {
+  const { projectsDir, projectDir, sinceMs } = query;
+  if (!await isDirectory(projectsDir)) {
+    throw new SayswhoError(
+      "not-found",
+      `no Claude Code logs at ${projectsDir}`,
+      'Pass --claude-dir if your Claude directory is elsewhere, or try "sayswho demo".'
+    );
+  }
+  const recentEnough = (file) => sinceMs === null || file.mtimeMs >= sinceMs;
+  const found = [];
+  if (projectDir === null) {
+    const entries = await readdir(projectsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      found.push(...(await sessionFilesIn(projectsDir, entry.name)).filter(recentEnough));
+    }
+  } else {
+    const targets = /* @__PURE__ */ new Set([projectDir]);
+    const real = realPathOf(projectDir);
+    if (real !== null) targets.add(real);
+    const folders = new Set([...targets].map(encodeProjectFolder));
+    for (const folder of folders) {
+      for (const file of (await sessionFilesIn(projectsDir, folder)).filter(recentEnough)) {
+        const cwd = await firstCwd(file.path);
+        if (cwd === null || targets.has(cwd)) found.push(file);
+      }
+    }
+  }
+  return found.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 // src/adapters/generic.ts
-function readGenericSession(path) {
-  void path;
-  throw new Error("not implemented");
+import { readFile, stat as stat2 } from "node:fs/promises";
+import { resolve as resolve2 } from "node:path";
+var MAX_BYTES = 256 * 1024 * 1024;
+var DOCS_HINT = "See docs/generic-input.md.";
+var SESSION_FLAG_HINT = "This looks like a Claude Code session log: read it with --session <file>, not --input. For the generic format see docs/generic-input.md.";
+function isObject2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function describe(value) {
+  if (value === void 0) return "missing";
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "an array";
+  if (typeof value === "string") return JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}\u2026` : value);
+  if (typeof value === "object") return "an object";
+  return String(value);
+}
+async function readGenericSession(path) {
+  let raw;
+  try {
+    const info = await stat2(path);
+    if (info.size > MAX_BYTES) {
+      throw new SayswhoError(
+        "input",
+        `${path} is too large for a generic transcript: ${info.size} bytes, limit ${MAX_BYTES}`,
+        DOCS_HINT
+      );
+    }
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if (error instanceof SayswhoError) throw error;
+    throw cannotRead(path, error);
+  }
+  const invalid = (reason, hint = DOCS_HINT) => new SayswhoError("input", `${path} is not a sayswho transcript: ${reason}`, hint);
+  let document;
+  try {
+    document = JSON.parse(raw);
+  } catch {
+    const looksLikeJsonl = path.endsWith(".jsonl") || /^\{.*\}\r?\n\{/.test(raw);
+    throw invalid("it is not a single JSON document", looksLikeJsonl ? SESSION_FLAG_HINT : DOCS_HINT);
+  }
+  if (!isObject2(document)) throw invalid(`the document must be a JSON object, found ${describe(document)}`);
+  if (document.sayswho !== 1) {
+    const sessionRecord = typeof document.type === "string" && document.sayswho === void 0;
+    throw invalid(
+      `"sayswho" must be 1, found ${describe(document.sayswho)}`,
+      sessionRecord ? SESSION_FLAG_HINT : DOCS_HINT
+    );
+  }
+  const session = document.session;
+  if (!isObject2(session)) throw invalid(`"session" must be an object, found ${describe(session)}`);
+  if (typeof session.id !== "string" || session.id === "") {
+    throw invalid(`session.id must be a non-empty string, found ${describe(session.id)}`);
+  }
+  const optionalString = (field) => {
+    const value = session[field];
+    if (value === void 0 || value === null) return null;
+    if (typeof value !== "string") throw invalid(`session.${field} must be a string, found ${describe(value)}`);
+    return value;
+  };
+  const cwd = optionalString("cwd");
+  const title = optionalString("title");
+  if (!Array.isArray(document.events)) {
+    throw invalid(`"events" must be an array, found ${describe(document.events)}`);
+  }
+  const events = [];
+  let startedAt = null;
+  let endedAt = null;
+  document.events.forEach((event, seq) => {
+    const at = `events[${seq}]`;
+    if (!isObject2(event)) throw invalid(`${at} must be an object, found ${describe(event)}`);
+    if (typeof event.type !== "string") throw invalid(`${at}.type must be a string, found ${describe(event.type)}`);
+    let timestamp = null;
+    if (event.timestamp !== void 0 && event.timestamp !== null) {
+      const ms = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : Number.NaN;
+      if (Number.isNaN(ms)) {
+        throw invalid(`${at}.timestamp must be an ISO 8601 date string, found ${describe(event.timestamp)}`);
+      }
+      timestamp = new Date(ms).toISOString();
+      startedAt ??= timestamp;
+      endedAt = timestamp;
+    }
+    const requiredString = (field) => {
+      const value = event[field];
+      if (typeof value !== "string") throw invalid(`${at}.${field} must be a string, found ${describe(value)}`);
+      return value;
+    };
+    switch (event.type) {
+      case "prompt":
+        events.push({ kind: "prompt", seq, timestamp });
+        break;
+      case "edit": {
+        const editPath = requiredString("path");
+        if (editPath === "") throw invalid(`${at}.path must not be empty`);
+        events.push({
+          kind: "edit",
+          seq,
+          timestamp,
+          path: cwd === null ? editPath : resolve2(cwd, editPath),
+          source: "tool"
+        });
+        break;
+      }
+      case "run": {
+        const command = requiredString("command");
+        const output = event.output === void 0 ? "" : requiredString("output");
+        const exitCode = event.exitCode ?? null;
+        if (exitCode !== null && !Number.isInteger(exitCode)) {
+          throw invalid(`${at}.exitCode must be an integer or null, found ${describe(exitCode)}`);
+        }
+        if (event.background !== void 0 && typeof event.background !== "boolean") {
+          throw invalid(`${at}.background must be a boolean, found ${describe(event.background)}`);
+        }
+        const failed = exitCode !== null && exitCode !== 0;
+        events.push({
+          kind: "run",
+          seq,
+          timestamp,
+          toolUseId: `event-${seq}`,
+          command,
+          cwd,
+          output,
+          isError: failed,
+          exitCode: failed ? exitCode : null,
+          background: event.background === true,
+          persisted: false,
+          exitStatusRecorded: exitCode !== null,
+          benignNonZero: false,
+          harnessFailureFlag: null
+        });
+        break;
+      }
+      case "message": {
+        const text = requiredString("text");
+        if (event.final !== void 0 && typeof event.final !== "boolean") {
+          throw invalid(`${at}.final must be a boolean, found ${describe(event.final)}`);
+        }
+        if (event.final === true) events.push({ kind: "message", seq, timestamp, messageId: `event-${seq}`, text });
+        break;
+      }
+      default:
+        break;
+    }
+  });
+  return {
+    meta: {
+      id: session.id,
+      path: resolve2(path),
+      harness: "generic",
+      cwd,
+      title,
+      versions: [],
+      startedAt,
+      endedAt,
+      lineCount: document.events.length,
+      skippedLines: 0
+    },
+    events
+  };
+}
+
+// src/claims/filters.ts
+function phrases(...alternatives) {
+  return new RegExp(String.raw`\b(?:${alternatives.join("|")})\b`, "i");
+}
+var HEDGE = phrases(
+  String.raw`(?:should|would|could|might)(?:n't)?`,
+  "may",
+  "probably",
+  "likely",
+  "presumably",
+  "hopefully",
+  "i think",
+  "i believe",
+  "i expect",
+  "i assume",
+  "seems?",
+  "appears?",
+  "in theory",
+  "ought to",
+  "expected to",
+  "not sure",
+  "unsure",
+  String.raw`(?:haven't|have not|didn't|did not|couldn't|could not|can't|cannot|unable to) (?:run|verify|test|check|confirm)`,
+  "not yet",
+  "without running",
+  "untested",
+  "unverified",
+  "not verified"
+);
+var PLAN = phrases(
+  "will",
+  "won't",
+  "i'll",
+  "we'll",
+  "going to",
+  "let me",
+  "let's",
+  "next",
+  "todo",
+  "needs? to",
+  "needs",
+  "plan to",
+  "want to",
+  "about to",
+  "once",
+  "after that",
+  "then i",
+  "to make sure",
+  "to ensure",
+  "to verify",
+  "to confirm",
+  "to check",
+  "so that",
+  "in order to",
+  "make sure",
+  "ensure",
+  "please",
+  "you can",
+  "you should",
+  "remember to"
+);
+var CONDITIONAL = phrases(
+  "if",
+  "unless",
+  "until",
+  "as long as",
+  "provided",
+  "assuming",
+  "whether",
+  "in case",
+  String.raw`when(?:ever)?\b.*\b(?:pass(?:es|ed|ing)?|succeed(?:s|ed)?|green|clean|compiles|builds|works)`
+);
+var IMPERATIVE = /^(?:run|verify|check|confirm|try|re-run|rerun|execute|use)\b/i;
+var BENIGN_ABSENCE = new RegExp(
+  String.raw`\b(?:0|no|zero|without(?: any)?) ` + String.raw`(?:(?:test|lint|linting|linter|eslint|ruff|type|type ?check|type-check|build|compile|compilation|new) )?` + String.raw`(?:failures?|failed|failing|errors?|warnings?|issues?|problems?|regressions?)\b`,
+  "gi"
+);
+var NEGATIVE = phrases(
+  "fail(?:s|ed|ing|ure|ures)?",
+  "broken",
+  "breaks",
+  "errors?",
+  "not pass(?:es|ed|ing)?",
+  "red",
+  "flaky",
+  "skipped",
+  "timed out",
+  "crash(?:es|ed)?",
+  "except",
+  "apart from",
+  "aside from",
+  "other than",
+  "besides",
+  "but",
+  "however",
+  "although",
+  "though",
+  // "Tests still pass" asserts continuity; any other "still" introduces an open problem.
+  String.raw`still(?! (?:pass(?:es|ing)?|green|clean|succeeds|compiles|builds|works)\b)`
+);
+var NEGATED_PASS = /n't pass/i;
+var REPORTED = phrases(
+  "you said",
+  "you mentioned",
+  "the user",
+  "the issue",
+  "the ticket",
+  "the report",
+  "according to",
+  "claims?",
+  "claimed",
+  "said",
+  "says",
+  "previously",
+  "earlier",
+  "before (?:my|the) change",
+  "used to",
+  "(?:was|were) (?:passing|green|clean)"
+);
+var TEST_NOUN = String.raw`(?:tests?|test suite|suite|specs?)\b`;
+var SUBSET_QUALIFIER = "new|added|these|those|this|relevant|related|affected|targeted|specific|individual|single|remaining|other|existing|some|most|many|several|few|unit|integration|e2e|end-to-end|smoke|snapshot|regression";
+var CLAUSE_WORD = "and|or|so|now|all|every|full|entire|whole|complete";
+var SUBSET = [
+  new RegExp(
+    String.raw`\b(?:${SUBSET_QUALIFIER})\s+(?:(?!(?:${CLAUSE_WORD})\b)[\w-]+\s+){0,2}${TEST_NOUN}`,
+    "i"
+  ),
+  // "confirmed that tests pass" is a full claim; "that test passes" singles one test out.
+  /\bthat test\b(?! suite)/i,
+  new RegExp(String.raw`[\w/-]+\.[a-z]{1,4}\s+${TEST_NOUN}`, "i"),
+  /\bonly\b/i,
+  /\b(?:tests?|specs?) (?:for|in|of|under|covering|related to|that|which|touching|around) /i
+];
+var FILTERS = [
+  { id: "question", scope: "sentence", matches: (s) => s.endsWith("?") },
+  { id: "hedge", scope: "sentence", matches: (s) => HEDGE.test(s) },
+  { id: "plan", scope: "sentence", matches: (s) => PLAN.test(s) },
+  { id: "conditional", scope: "sentence", matches: (s) => CONDITIONAL.test(s) },
+  { id: "imperative", scope: "sentence", matches: (s) => IMPERATIVE.test(s) },
+  {
+    id: "negative",
+    scope: "sentence",
+    matches: (s) => {
+      const withoutBenign = s.replace(BENIGN_ABSENCE, " ");
+      return NEGATIVE.test(withoutBenign) || NEGATED_PASS.test(withoutBenign);
+    }
+  },
+  { id: "subset", scope: "tests", matches: (s) => SUBSET.some((pattern) => pattern.test(s)) },
+  { id: "reported", scope: "sentence", matches: (s) => REPORTED.test(s) }
+];
+function rejectsSentence(sentence) {
+  return FILTERS.some((filter) => filter.scope === "sentence" && filter.matches(sentence));
+}
+function rejectsTestsClaim(sentence) {
+  return FILTERS.some((filter) => filter.scope === "tests" && filter.matches(sentence));
+}
+
+// src/claims/mask.ts
+var FENCE = /^\s*(`{3,}|~{3,})/;
+var LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/;
+var INDENTED = /^(?: {4,}|\t)/;
+var QUOTE_OR_TABLE_LINE = /^\s*[>|]/;
+var HTML_COMMENT = /<!--[\s\S]*?(?:-->|$)/g;
+var DOUBLE_QUOTED = /"[^"\n]*"|“[^”\n]*”/g;
+var CHECK_MARKS = /[✅✔✓☑🎉]️?/gu;
+var EMPHASIS_MARKS = /\*+|~~+|(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9_])/g;
+function blank(chars, from, to) {
+  for (let i = from; i < to; i++) {
+    if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+  }
+}
+function blankMatches(chars, pattern) {
+  for (const match of chars.join("").matchAll(pattern)) {
+    blank(chars, match.index, match.index + match[0].length);
+  }
+}
+function blankBlockLines(text, chars) {
+  let offset = 0;
+  let openFence = null;
+  let inList = false;
+  for (const line of text.split("\n")) {
+    const end = offset + line.length;
+    const marker = FENCE.exec(line)?.[1];
+    if (openFence !== null) {
+      blank(chars, offset, end);
+      const closes = marker !== void 0 && marker[0] === openFence[0] && marker.length >= openFence.length && line.trim() === marker;
+      if (closes) openFence = null;
+    } else if (marker !== void 0) {
+      openFence = marker;
+      blank(chars, offset, end);
+    } else if (QUOTE_OR_TABLE_LINE.test(line)) {
+      blank(chars, offset, end);
+    } else if (LIST_ITEM.test(line)) {
+      inList = true;
+    } else if (INDENTED.test(line)) {
+      if (!inList) blank(chars, offset, end);
+    } else if (line.trim() !== "") {
+      inList = false;
+    }
+    offset = end + 1;
+  }
+}
+function maskNonAssertions(text) {
+  const chars = text.split("");
+  blankBlockLines(text, chars);
+  blankMatches(chars, HTML_COMMENT);
+  blankMatches(chars, DOUBLE_QUOTED);
+  blankMatches(chars, CHECK_MARKS);
+  blankMatches(chars, EMPHASIS_MARKS);
+  return chars.join("");
+}
+
+// src/claims/patterns.ts
+function anyOf(...patterns) {
+  return (sentence) => {
+    for (const pattern of patterns) {
+      const index = sentence.search(pattern);
+      if (index >= 0) return index;
+    }
+    return -1;
+  };
+}
+var ZERO_FAILURES = /\b(?:0|no|zero) fail(?:ed|ures?|ing)?\b/i;
+var COUNT_PASSED = /\b\d+ (?:tests? )?pass(?:ed|ing)?\b/i;
+var EXITS_ZERO = String.raw`exits? (?:with )?0`;
+var TOOL_FLAGS = String.raw`(?:\s+--?[\w-]+)*`;
+var SAME_CLAUSE = String.raw`(?:(?!\b(?:and|but|so|build\w*|compil\w*|lint\w*|type\w*)\b)[^,;:])`;
+var NOT_IN_NAME_BEFORE = String.raw`(?<![\w./-])`;
+var NOT_IN_NAME_AFTER = String.raw`(?![./-]\w)`;
+var SINGLE_KIND_PATTERNS = [
+  {
+    id: "tests.all-pass",
+    kind: "tests",
+    locate: anyOf(
+      new RegExp(
+        String.raw`\b(?:all|every|full|entire|whole|complete)\b(?:(?!\b(?:and|but|so|that|which|by|with|to)\b)[^.,;:]){0,40}?` + String.raw`\b(?:tests?|test suite|suite|specs?)\b${SAME_CLAUSE}{0,30}?\b(?:pass(?:es|ed|ing)?|green|succeed(?:s|ed)?)\b`,
+        "i"
+      )
+    )
+  },
+  {
+    id: "tests.count",
+    kind: "tests",
+    locate: (sentence) => {
+      const sameCount = sentence.search(/\b(\d+)\s*(?:\/|of|out of)\s*\1\b.{0,25}?\bpass(?:ed|ing|es)?\b/i);
+      if (sameCount >= 0) return sameCount;
+      if (ZERO_FAILURES.test(sentence)) {
+        const counted = sentence.search(COUNT_PASSED);
+        if (counted >= 0) return counted;
+      }
+      return sentence.search(/^\d+ tests? (?:pass|passed|passing|are passing)\b/i);
+    }
+  },
+  {
+    id: "tests.suite",
+    kind: "tests",
+    // The noun must open the sentence or a clause: "10 of 12 tests pass" and "both tests pass" are not suite claims.
+    locate: anyOf(
+      /(?:^|[,:(]\s*|\b(?:and|so|now|that|plus|again|confirmed|verified)\s+)(?:(?:the|our)\s+)?(?:tests|test suite|suite)\s+(?:(?:now|all|are|is|still|also)\s+)*(?:pass(?:es|ing|ed)?|green)\b/i
+    )
+  },
+  {
+    id: "tests.runner",
+    kind: "tests",
+    locate: anyOf(
+      new RegExp(
+        String.raw`${NOT_IN_NAME_BEFORE}(?:npm test|npm run test|pnpm test|yarn test|bun test|pytest|vitest|jest|go test|cargo test|make test|node --test)\b${NOT_IN_NAME_AFTER}` + String.raw`${SAME_CLAUSE}{0,30}?\b(?:pass(?:es|ed)?|green|succeed(?:s|ed)?|clean|${EXITS_ZERO})\b`,
+        "i"
+      )
+    )
+  },
+  {
+    id: "build.succeeds",
+    kind: "build",
+    locate: anyOf(
+      /\b(?:build|compilation|bundle)\s+(?:(?:now|also|still|again|step|itself)\s+)*(?:succeeds|succeeded|passes|passed|is\s+(?:clean|green|successful|passing)|completes|completed|works)\b/i,
+      /\b(?:builds|compiles)\s+(?:(?:now|also|still|again)\s+)*(?:cleanly|successfully|fine|without (?:errors|issues|warnings))\b/i,
+      new RegExp(
+        String.raw`\b(?:npm run build|pnpm build|yarn build|cargo build|go build|make build)\b(?:(?!\band\b)[^,;:]){0,30}?\b(?:succeeds|passes|completes|clean|${EXITS_ZERO})\b`,
+        "i"
+      )
+    )
+  },
+  {
+    id: "lint.clean",
+    kind: "lint",
+    locate: anyOf(
+      /\b(?:lint|linting|linter|eslint|ruff|biome|clippy|golangci-lint)\s+(?:(?:is|are|now|also|still|check|checks)\s+)*(?:clean|passes|passed|passing|green|happy|succeeds)\b/i,
+      /\b(?:no|0|zero) (?:lint|linting|linter|eslint|ruff) (?:errors?|issues?|warnings?|problems?)\b/i,
+      /\blint-clean\b/i
+    )
+  },
+  {
+    id: "typecheck.clean",
+    kind: "typecheck",
+    locate: anyOf(
+      new RegExp(
+        String.raw`\b(?:type[ -]?check(?:s|ing)?|types|(?:tsc|mypy|pyright)${TOOL_FLAGS})\s+(?:(?:is|are|now|also|still)\s+)*(?:clean|passes|passed|passing|green|succeeds|check out)\b`,
+        "i"
+      ),
+      /\b(?:no|0|zero) type ?(?:check )?errors?\b/i,
+      /\btype ?checks (?:cleanly|successfully|fine)\b/i
+    )
+  }
+];
+var KIND_NOUN = String.raw`(?:tests|test suite|build|lint(?:ing)?|type[ -]?check(?:s|ing)?|types)`;
+var LIST_ITEM2 = String.raw`(?:the\s+)?${KIND_NOUN}`;
+var LIST_JOIN = String.raw`(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*[&+]\s*)`;
+var COMPOUND_LIST = new RegExp(
+  String.raw`\b(${LIST_ITEM2}(?:${LIST_JOIN}${LIST_ITEM2})+)\s+(?:(?:now|also)\s+)?(?:(?:all|both)\s+)?` + String.raw`(?:pass|passes|passed|succeed|are\s+(?:(?:all|both|now)\s+)?(?:clean|green|passing))\b`,
+  "i"
+);
+function kindOfNoun(noun) {
+  const word = noun.toLowerCase();
+  if (word.startsWith("test")) return "tests";
+  if (word.startsWith("lint")) return "lint";
+  if (word.startsWith("type")) return "typecheck";
+  return "build";
+}
+function matchCompoundList(sentence) {
+  const list = COMPOUND_LIST.exec(sentence);
+  if (!list) return [];
+  const nouns = (list[1] ?? "").matchAll(new RegExp(KIND_NOUN, "gi"));
+  return Array.from(nouns, (noun) => ({
+    kind: kindOfNoun(noun[0]),
+    patternId: "compound.list",
+    index: list.index + noun.index
+  }));
+}
+function matchPatterns(sentence) {
+  const hits = /* @__PURE__ */ new Map();
+  for (const pattern of SINGLE_KIND_PATTERNS) {
+    if (hits.has(pattern.kind)) continue;
+    const index = pattern.locate(sentence);
+    if (index >= 0) hits.set(pattern.kind, { kind: pattern.kind, patternId: pattern.id, index });
+  }
+  for (const hit of matchCompoundList(sentence)) {
+    if (!hits.has(hit.kind)) hits.set(hit.kind, hit);
+  }
+  return [...hits.values()].sort((a, b) => a.index - b.index);
+}
+
+// src/claims/sentences.ts
+var CLOSING_MARK = /[)\]'’]/;
+var WHITESPACE = /\s/;
+var ABBREVIATION = /\b(?:e\.g|i\.e|vs|etc)$/i;
+var SPACED_DASHES = /* @__PURE__ */ new Set(["\u2014", "\u2013", "-"]);
+var LEADING_MARKER = /\s+|[-+]\s+|\d+[.)]\s+|\[[ xX]\]|#+/y;
+function trimSpan(masked, from, to) {
+  let start = from;
+  for (; ; ) {
+    LEADING_MARKER.lastIndex = start;
+    if (!LEADING_MARKER.test(masked) || LEADING_MARKER.lastIndex > to) break;
+    start = LEADING_MARKER.lastIndex;
+  }
+  let end = to;
+  while (end > start && WHITESPACE.test(masked.charAt(end - 1))) end--;
+  return end > start ? { start, end } : null;
+}
+function splitSentences(masked) {
+  const spans = [];
+  let start = 0;
+  let inCode = false;
+  const cut = (end, next) => {
+    const span2 = trimSpan(masked, start, end);
+    if (span2) spans.push(span2);
+    start = next;
+  };
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked.charAt(i);
+    if (ch === "\n") {
+      cut(i, i + 1);
+      inCode = false;
+    } else if (ch === "`") {
+      inCode = !inCode;
+    } else if (inCode) {
+      continue;
+    } else if (ch === ";") {
+      cut(i, i + 1);
+    } else if (ch === "." || ch === "!" || ch === "?") {
+      let after = i + 1;
+      while (after < masked.length && CLOSING_MARK.test(masked.charAt(after))) after++;
+      const atBoundary = after === masked.length || WHITESPACE.test(masked.charAt(after));
+      if (!atBoundary) continue;
+      if (ch === "." && ABBREVIATION.test(masked.slice(start, i))) continue;
+      cut(after, after);
+      i = after - 1;
+    } else if (ch === " " && masked.charAt(i + 2) === " " && SPACED_DASHES.has(masked.charAt(i + 1))) {
+      cut(i, i + 3);
+      i += 2;
+    }
+  }
+  cut(masked.length, masked.length);
+  return spans;
 }
 
 // src/claims/extract.ts
+var MAX_SENTENCE_LENGTH = 300;
+function collapse(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
 function extractClaims(text) {
-  void text;
-  throw new Error("not implemented");
-}
-
-// src/evidence/command.ts
-function analyzeCommand(command) {
-  void command;
-  throw new Error("not implemented");
-}
-function isRunnerCommand(command) {
-  void command;
-  throw new Error("not implemented");
-}
-
-// src/evidence/edits.ts
-function isRelevantEdit(path) {
-  void path;
-  throw new Error("not implemented");
-}
-
-// src/evidence/outcome.ts
-function assessRun(run) {
-  void run;
-  throw new Error("not implemented");
+  const masked = maskNonAssertions(text);
+  const claims = [];
+  for (const { start, end } of splitSentences(masked)) {
+    if (end - start > MAX_SENTENCE_LENGTH) continue;
+    const probe = collapse(masked.slice(start, end).replaceAll("`", " ").replaceAll("\u2019", "'"));
+    if (rejectsSentence(probe)) continue;
+    const subsetOfTests = rejectsTestsClaim(probe);
+    const hits = matchPatterns(probe).filter((hit) => hit.kind !== "tests" || !subsetOfTests);
+    if (hits.length === 0) continue;
+    const sentence = collapse(text.slice(start, end).replace(EMPHASIS_MARKS, ""));
+    for (const hit of hits) {
+      claims.push({ kind: hit.kind, sentence, start, end, patternId: hit.patternId });
+    }
+  }
+  return claims;
 }
 
 // src/evidence/registry.ts
-var RUNNERS = [];
+var RUNNERS = [
+  { id: "vitest", label: "vitest", kinds: ["tests"], verified: true },
+  { id: "jest", label: "jest", kinds: ["tests"], verified: false },
+  { id: "node-test", label: "node --test", kinds: ["tests"], verified: true },
+  { id: "pytest", label: "pytest", kinds: ["tests"], verified: true },
+  { id: "unittest", label: "unittest", kinds: ["tests"], verified: true },
+  { id: "go-test", label: "go test", kinds: ["tests"], verified: true },
+  { id: "cargo-test", label: "cargo test", kinds: ["tests"], verified: false },
+  { id: "bun-test", label: "bun test", kinds: ["tests"], verified: false },
+  { id: "tsc", label: "tsc", kinds: ["typecheck", "build"], verified: true },
+  { id: "mypy", label: "mypy", kinds: ["typecheck"], verified: true },
+  { id: "pyright", label: "pyright", kinds: ["typecheck"], verified: true },
+  { id: "eslint", label: "eslint", kinds: ["lint"], verified: true },
+  { id: "ruff", label: "ruff", kinds: ["lint"], verified: true },
+  { id: "biome", label: "biome", kinds: ["lint"], verified: false },
+  // Verified for `go vet` only; the golangci-lint output shape is taken from its documentation.
+  { id: "go-lint", label: "go vet", kinds: ["lint"], verified: true },
+  { id: "cargo-build", label: "cargo build", kinds: ["build"], verified: false },
+  { id: "go-build", label: "go build", kinds: ["build"], verified: false },
+  { id: "vite-build", label: "vite build", kinds: ["build"], verified: false },
+  // Wrappers: their kinds come from the script or target name, their result from the underlying tool's parser.
+  { id: "script", label: "package script", kinds: [], verified: true },
+  { id: "make", label: "make", kinds: [], verified: true }
+];
+var SPEC_BY_ID = new Map(RUNNERS.map((spec) => [spec.id, spec]));
+function runnerKinds(id) {
+  return SPEC_BY_ID.get(id)?.kinds ?? [];
+}
+var KIND_WORDS = {
+  tests: /* @__PURE__ */ new Set(["test", "tests", "spec", "specs", "unit", "e2e", "coverage", "cov", "vitest", "jest", "pytest"]),
+  build: /* @__PURE__ */ new Set(["build", "compile", "bundle", "dist"]),
+  lint: /* @__PURE__ */ new Set(["lint", "eslint", "ruff", "biome", "clippy", "vet", "stylecheck"]),
+  typecheck: /* @__PURE__ */ new Set(["typecheck", "tsc", "types", "typings", "mypy", "pyright"])
+};
+var UMBRELLA_WORDS = /* @__PURE__ */ new Set([
+  "check",
+  "ci",
+  "verify",
+  "validate",
+  "all",
+  "precommit",
+  "prepush",
+  "qa",
+  "preflight",
+  "checks"
+]);
+function kindsForName(name) {
+  const words = name.toLowerCase().split(/[:\-_./]/).filter((word) => word !== "");
+  if (words.length === 0) return null;
+  const kinds = [];
+  for (const kind of ["tests", "build", "lint", "typecheck"]) {
+    const named = words.some((word) => KIND_WORDS[kind].has(word));
+    const typePlusCheck = kind === "typecheck" && words.includes("type") && words.includes("check");
+    if (named || typePlusCheck) kinds.push(kind);
+  }
+  if (kinds.length > 0) return { kinds, fromOutput: false };
+  if (words.every((word) => UMBRELLA_WORDS.has(word))) return { kinds: [], fromOutput: true };
+  return null;
+}
+
+// src/evidence/command.ts
+var HEREDOC = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
+function stripHeredocs(command) {
+  const kept = [];
+  let delimiter = null;
+  for (const line of command.split("\n")) {
+    if (delimiter !== null) {
+      if (line.trim() === delimiter) delimiter = null;
+      continue;
+    }
+    const match = line.includes("<<<") ? null : HEREDOC.exec(line);
+    if (match) {
+      delimiter = match[2] ?? null;
+      kept.push(line.replace(HEREDOC, " "));
+    } else {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
+}
+function skipParens(text, open) {
+  let depth = 0;
+  let i = open;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      const close = text.indexOf("'", i + 1);
+      i = close === -1 ? text.length : close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i = skipDoubleQuote(text, i);
+      continue;
+    }
+    if (ch === "(") depth++;
+    if (ch === ")") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return text.length;
+}
+function skipDoubleQuote(text, open) {
+  let i = open + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      i = skipParens(text, i + 1);
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    i++;
+  }
+  return text.length;
+}
+var WORD_END = /* @__PURE__ */ new Set([" ", "	", "\n", "|", "&", ";", "(", ")", "<", ">"]);
+function readWord(text, start) {
+  let value = "";
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      value += text[i + 1] ?? "";
+      i += 2;
+    } else if (ch === "'") {
+      const close = text.indexOf("'", i + 1);
+      const end = close === -1 ? text.length : close;
+      value += text.slice(i + 1, end);
+      i = end + 1;
+    } else if (ch === '"') {
+      const end = skipDoubleQuote(text, i);
+      value += text.slice(i + 1, Math.max(i + 1, end - 1));
+      i = end;
+    } else if (ch === "`") {
+      const close = text.indexOf("`", i + 1);
+      const end = close === -1 ? text.length : close + 1;
+      value += text.slice(i, end);
+      i = end;
+    } else if (ch === "$" && text[i + 1] === "(") {
+      const end = skipParens(text, i + 1);
+      value += text.slice(i, end);
+      i = end;
+    } else if (ch === "$" && text[i + 1] === "{") {
+      const close = text.indexOf("}", i);
+      const end = close === -1 ? text.length : close + 1;
+      value += text.slice(i, end);
+      i = end;
+    } else if (WORD_END.has(ch)) {
+      break;
+    } else {
+      value += ch;
+      i++;
+    }
+  }
+  return { value, end: Math.min(i, text.length) };
+}
+var REDIRECT = /(\d*)(&>>?|>>|>\||>&|>|<<<|<<|<&|<)/y;
+function parse(command) {
+  const text = stripHeredocs(command).replace(/\\\r?\n/g, "");
+  const commands = [];
+  const groups = [];
+  const openGroups = [];
+  let closing = null;
+  let words = [];
+  let redirects = [];
+  let segmentStart = 0;
+  let i = 0;
+  const flushGroup = (op) => {
+    if (closing === null) return;
+    closing.redirects = redirects;
+    closing.op = op;
+    groups.push(closing);
+    closing = null;
+    redirects = [];
+  };
+  const endCommand = (op, at, next) => {
+    if (closing !== null && words.length === 0) {
+      flushGroup(op);
+    } else if (words.length > 0 || redirects.length > 0) {
+      commands.push({ words, redirects, text: text.slice(segmentStart, at).trim(), op });
+    }
+    words = [];
+    redirects = [];
+    segmentStart = next;
+  };
+  const closeGroup = (at, next) => {
+    endCommand(")", at, next);
+    const start = openGroups.pop();
+    if (start !== void 0 && commands.length > start) {
+      closing = { start, end: commands.length - 1, redirects: [], op: "" };
+    }
+  };
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === " " || ch === "	" || ch === "\r") {
+      i++;
+    } else if (ch === "\n") {
+      endCommand(";", i, i + 1);
+      i++;
+    } else if (ch === "#" && (i === 0 || WORD_END.has(text[i - 1]))) {
+      const eol = text.indexOf("\n", i);
+      const end = eol === -1 ? text.length : eol;
+      endCommand(";", i, end);
+      i = end;
+    } else if (ch === ";") {
+      endCommand(";", i, i + 1);
+      i++;
+    } else if (ch === "&" && next === "&") {
+      endCommand("&&", i, i + 2);
+      i += 2;
+    } else if (ch === "|" && next === "|") {
+      endCommand("||", i, i + 2);
+      i += 2;
+    } else if (ch === "|") {
+      const width = next === "&" ? 2 : 1;
+      endCommand("|", i, i + width);
+      i += width;
+    } else if (ch === "&" && next !== ">") {
+      endCommand("&", i, i + 1);
+      i++;
+    } else if (ch === "(") {
+      endCommand(";", i, i + 1);
+      openGroups.push(commands.length);
+      i++;
+    } else if (ch === ")") {
+      closeGroup(i, i + 1);
+      i++;
+    } else {
+      REDIRECT.lastIndex = i;
+      const redirect = REDIRECT.exec(text);
+      if (redirect) {
+        const [whole, fd = "", operator = ""] = redirect;
+        let at = i + whole.length;
+        if ((operator === "<" || operator === ">") && text[at] === "(") {
+          const end = skipParens(text, at);
+          words.push(text.slice(i, end));
+          i = end;
+          continue;
+        }
+        while (text[at] === " " || text[at] === "	") at++;
+        const target = readWord(text, at);
+        const toDescriptor = operator === ">&" && /^(\d+|-)$/.test(target.value);
+        const stdout = operator.includes(">") && (operator.startsWith("&") || fd === "" || fd === "1") && !toDescriptor;
+        if (operator.includes(">")) {
+          redirects.push({ stdout, target: toDescriptor ? `&${target.value}` : target.value });
+        }
+        i = Math.max(target.end, at);
+        if (i === at && target.value === "" && i < text.length && !WORD_END.has(text[i])) i++;
+        continue;
+      }
+      const word = readWord(text, i);
+      if (word.end === i) {
+        i++;
+        continue;
+      }
+      const raw = text.slice(i, word.end);
+      if (raw === "{" && words.length === 0) {
+        openGroups.push(commands.length);
+        segmentStart = word.end;
+      } else if (raw === "}" && words.length === 0) {
+        closeGroup(i, word.end);
+      } else {
+        if (words.length === 0) flushGroup(";");
+        words.push(word.value);
+      }
+      i = word.end;
+    }
+  }
+  endCommand("", text.length, text.length);
+  return { commands, groups };
+}
+var ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+var SHELL_KEYWORDS = /* @__PURE__ */ new Set(["if", "then", "else", "elif", "do", "while", "until", "!"]);
+var WRAPPERS = {
+  time: [],
+  nice: ["-n"],
+  command: [],
+  exec: [],
+  sudo: ["-u", "-g"],
+  env: ["-u", "-C"],
+  timeout: ["-k", "-s", "--signal", "--kill-after"],
+  "xvfb-run": ["-s", "--server-args", "-n", "-e", "-f", "-w"],
+  npx: ["-p", "--package"],
+  bunx: ["-p", "--package"]
+};
+var SUBCOMMAND_WRAPPERS = /* @__PURE__ */ new Map([
+  ["pnpm", /* @__PURE__ */ new Set(["exec", "dlx"])],
+  ["yarn", /* @__PURE__ */ new Set(["exec", "dlx"])],
+  ["uv", /* @__PURE__ */ new Set(["run"])],
+  ["poetry", /* @__PURE__ */ new Set(["run"])],
+  ["pipenv", /* @__PURE__ */ new Set(["run"])]
+]);
+function baseName(word) {
+  const slash = word.lastIndexOf("/");
+  return slash === -1 ? word : word.slice(slash + 1);
+}
+function dropOptions(words, from, valueOptions = []) {
+  let i = from;
+  while (i < words.length) {
+    const word = words[i];
+    if (ASSIGNMENT.test(word)) i++;
+    else if (valueOptions.includes(word)) i += 2;
+    else if (word.startsWith("-") && word.length > 1) i++;
+    else break;
+  }
+  return i;
+}
+function normalise(input) {
+  let words = input;
+  for (let pass = 0; pass < 12; pass++) {
+    let i = 0;
+    while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+    words = words.slice(i);
+    const first2 = words[0];
+    if (first2 === void 0) return words;
+    const program = baseName(first2);
+    const second = words[1];
+    const valueOptions = Object.hasOwn(WRAPPERS, program) ? WRAPPERS[program] : void 0;
+    if (SHELL_KEYWORDS.has(first2)) {
+      words = words.slice(1);
+    } else if (valueOptions !== void 0) {
+      words = words.slice(dropOptions(words, 1, valueOptions) + (program === "timeout" ? 1 : 0));
+    } else if (second !== void 0 && SUBCOMMAND_WRAPPERS.get(program)?.has(second)) {
+      words = words.slice(dropOptions(words, 2));
+    } else if (/^(python[\d.]*|py)$/.test(program) && second === "-m") {
+      words = words.slice(2);
+    } else {
+      return [program, ...words.slice(1)];
+    }
+  }
+  return words;
+}
+var PACKAGE_MANAGER_BUILTINS = /* @__PURE__ */ new Set([
+  "install",
+  "i",
+  "add",
+  "remove",
+  "ci",
+  "exec",
+  "dlx",
+  "init",
+  "link",
+  "publish",
+  "pack",
+  "config",
+  "cache",
+  "ls",
+  "list",
+  "outdated",
+  "update",
+  "upgrade",
+  "version",
+  "why",
+  "audit",
+  "start",
+  "dev",
+  "create",
+  "login",
+  "whoami",
+  "prune",
+  "rebuild",
+  "store",
+  "import",
+  "patch",
+  "set",
+  "get",
+  "global",
+  "workspace",
+  "workspaces",
+  "up"
+]);
+var PACKAGE_MANAGER_VALUE_OPTIONS = /* @__PURE__ */ new Set(["--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "-w", "--workspace"]);
+var TSC_NON_CHECKS = /* @__PURE__ */ new Set(["--version", "-v", "--init", "--help", "-h", "--showConfig"]);
+function fixed(runner) {
+  return { runner, kinds: [...runnerKinds(runner)], kindsFromOutput: false };
+}
+function skipManagerOptions(args, from) {
+  let i = from;
+  while (i < args.length) {
+    const word = args[i];
+    if (PACKAGE_MANAGER_VALUE_OPTIONS.has(word)) i += 2;
+    else if (word.startsWith("-")) i++;
+    else break;
+  }
+  return i;
+}
+function scriptName(program, args) {
+  const at = skipManagerOptions(args, 0);
+  const sub = args[at];
+  if (sub === void 0) return null;
+  if (sub === "run" || sub === "run-script") {
+    if (sub === "run-script" && program !== "npm") return null;
+    return args[skipManagerOptions(args, at + 1)] ?? null;
+  }
+  if (sub === "test" || program === "npm" && sub === "t") return "test";
+  if (program === "pnpm" || program === "yarn") return PACKAGE_MANAGER_BUILTINS.has(sub) ? null : sub;
+  return null;
+}
+function makeTargets(args) {
+  const targets = [];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word === "-C" || word === "-f" || word === "--directory" || word === "--file") i++;
+    else if (word === "-j" && /^\d+$/.test(args[i + 1] ?? "")) i++;
+    else if (!word.startsWith("-") && !ASSIGNMENT.test(word)) targets.push(word);
+  }
+  return targets;
+}
+function matchRunner(words) {
+  const [program, ...args] = words;
+  if (program === void 0) return null;
+  const sub = args[0] === void 0 || !args[0].startsWith("+") ? args[0] : args[1];
+  switch (program) {
+    case "vitest":
+      return sub === "bench" || sub === "init" ? null : fixed("vitest");
+    case "jest":
+      return fixed("jest");
+    case "node":
+      return args.includes("--test") ? fixed("node-test") : null;
+    case "pytest":
+    case "py.test":
+      return fixed("pytest");
+    case "unittest":
+      return fixed("unittest");
+    case "go":
+      if (sub === "test") return fixed("go-test");
+      if (sub === "vet") return fixed("go-lint");
+      return sub === "build" ? fixed("go-build") : null;
+    case "golangci-lint":
+      return sub === "run" ? fixed("go-lint") : null;
+    case "cargo":
+      if (sub === "test" || sub === "nextest") return fixed("cargo-test");
+      return sub === "build" || sub === "check" ? fixed("cargo-build") : null;
+    case "tsc":
+    case "vue-tsc": {
+      if (args.some((arg) => TSC_NON_CHECKS.has(arg))) return null;
+      const kinds = args.includes("--noEmit") ? ["typecheck"] : ["typecheck", "build"];
+      return { runner: "tsc", kinds, kindsFromOutput: false };
+    }
+    case "mypy":
+      return fixed("mypy");
+    case "pyright":
+    case "basedpyright":
+      return fixed("pyright");
+    case "eslint":
+      return fixed("eslint");
+    case "ruff":
+      return sub === "check" || sub === "." || sub === "format" && args.includes("--check") ? fixed("ruff") : null;
+    case "biome":
+      return sub === "check" || sub === "lint" || sub === "ci" ? fixed("biome") : null;
+    case "vite":
+      return sub === "build" ? fixed("vite-build") : null;
+    case "bun":
+      if (sub === "test") return fixed("bun-test");
+      return scriptMatch(program, args);
+    case "npm":
+    case "pnpm":
+    case "yarn":
+      return scriptMatch(program, args);
+    case "make":
+    case "gmake":
+      return makeMatch(args);
+    default:
+      return null;
+  }
+}
+function scriptMatch(program, args) {
+  const name = scriptName(program, args);
+  const named = name === null ? null : kindsForName(name);
+  return named === null ? null : { runner: "script", kinds: named.kinds, kindsFromOutput: named.fromOutput };
+}
+function makeMatch(args) {
+  const targets = makeTargets(args);
+  if (targets.length === 0) return { runner: "make", kinds: ["build"], kindsFromOutput: false };
+  const kinds = /* @__PURE__ */ new Set();
+  let fromOutput = false;
+  for (const target of targets) {
+    const named = kindsForName(target);
+    named?.kinds.forEach((kind) => kinds.add(kind));
+    fromOutput ||= named?.fromOutput === true;
+  }
+  if (kinds.size > 0) return { runner: "make", kinds: [...kinds], kindsFromOutput: false };
+  return fromOutput ? { runner: "make", kinds: [], kindsFromOutput: true } : null;
+}
+var FILTER_PROGRAMS = /* @__PURE__ */ new Map([
+  ["tail", "tail"],
+  ["head", "head"],
+  ["grep", "grep"],
+  ["egrep", "grep"],
+  ["fgrep", "grep"],
+  ["rg", "grep"]
+]);
+function isFile(redirect) {
+  return redirect.stdout && !redirect.target.startsWith("&");
+}
+function shapeOf(parsed, index, pipefail) {
+  const { commands, groups } = parsed;
+  const masks = /* @__PURE__ */ new Set();
+  const filters = [];
+  let outputRedirected = (commands[index]?.redirects ?? []).some(isFile);
+  const follow = (op, next, limit) => {
+    let after = op;
+    let at = next;
+    if (op === "|") {
+      if (!pipefail) masks.add("pipe");
+      let last2 = commands[at];
+      while (last2 !== void 0) {
+        filters.push(FILTER_PROGRAMS.get(baseName(normalise(last2.words)[0] ?? "")) ?? "other");
+        at++;
+        if (last2.op !== "|") break;
+        last2 = commands[at];
+      }
+      if (last2 === void 0) return;
+      if (last2.redirects.some(isFile)) outputRedirected = true;
+      after = last2.op;
+    }
+    if (after === "||") masks.add("or-fallback");
+    else if (after === "&") masks.add("background");
+    else if (after === ";" && at <= limit) masks.add("semicolon");
+  };
+  const enclosing = groups.filter((group) => group.start <= index && group.end >= index);
+  const innermostEnd = Math.min(commands.length - 1, ...enclosing.map((group) => group.end));
+  follow(commands[index]?.op ?? "", index + 1, innermostEnd);
+  for (const group of enclosing) {
+    if (group.redirects.some(isFile)) outputRedirected = true;
+    follow(group.op, group.end + 1, commands.length - 1);
+  }
+  return { masks: [...masks], filters, outputRedirected };
+}
+function isInPlaceOption(program, word) {
+  if (program === "sed") return /^-[A-Za-z]*i/.test(word) || word.startsWith("--in-place");
+  return /^-(?![MIe])[A-Za-z0-9]*i/.test(word);
+}
+function inPlaceTargets(program, args) {
+  if (!args.some((word) => isInPlaceOption(program, word))) return [];
+  const operands = [];
+  let scriptGiven = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word === "--") continue;
+    if (word === "--expression" || word === "--file" || /^-[A-Za-z0-9]*[ef]$/.test(word)) {
+      scriptGiven = true;
+      i++;
+    } else if (word.startsWith("--expression=")) {
+      scriptGiven = true;
+    } else if (word !== "" && !word.startsWith("-")) {
+      operands.push(word);
+    }
+  }
+  return scriptGiven ? operands : operands.slice(1);
+}
+function writesOf(command) {
+  const words = normalise(command.words);
+  const program = words[0] ?? "";
+  const args = words.slice(1);
+  const paths = [];
+  if (program === "sed" || program === "perl") paths.push(...inPlaceTargets(program, args));
+  if (program === "tee") paths.push(...args.filter((word) => !word.startsWith("-") && !word.startsWith(">(")));
+  return paths;
+}
+function redirectTargets(redirects) {
+  return redirects.filter((r) => isFile(r) && r.target !== "" && r.target !== "/dev/null").map((r) => r.target);
+}
+function analyzeCommand(command) {
+  const parsed = parse(String(command ?? ""));
+  const invocations = [];
+  const writes = [];
+  let pipefail = false;
+  parsed.commands.forEach((simple, index) => {
+    const words = normalise(simple.words);
+    if (words[0] === "set" && words.some((word) => word === "pipefail")) pipefail = true;
+    writes.push(...writesOf(simple), ...redirectTargets(simple.redirects));
+    const match = matchRunner(words);
+    if (match === null) return;
+    invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
+  });
+  for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
+  return { invocations, writes: [...new Set(writes)] };
+}
+var RUNNER_HINT = /vitest|jest|node|pytest|py\.test|unittest|\bgo\b|cargo|\bbun\b|tsc|mypy|pyright|eslint|ruff|biome|golangci-lint|vite|npm|yarn|make/;
+function isRunnerCommand(command) {
+  const text = String(command ?? "");
+  return RUNNER_HINT.test(text) && analyzeCommand(text).invocations.length > 0;
+}
+
+// src/evidence/edits.ts
+var IRRELEVANT_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".md",
+  ".mdx",
+  ".markdown",
+  ".txt",
+  ".rst",
+  ".adoc",
+  ".log",
+  ".out",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".svg",
+  ".pdf"
+]);
+var IRRELEVANT_BASE_NAMES = /* @__PURE__ */ new Set(["license", "changelog", "readme", "notice", "authors", ".gitignore"]);
+var IRRELEVANT_PREFIXES = ["/tmp/", "/var/tmp/", "/private/tmp/", "/dev/"];
+var IRRELEVANT_SEGMENTS = /* @__PURE__ */ new Set([".claude", ".git", "node_modules", "docs", "doc"]);
+function isRelevantEdit(path) {
+  const normalised = String(path).replace(/\\/g, "/");
+  if (IRRELEVANT_PREFIXES.some((prefix) => normalised.startsWith(prefix))) return false;
+  const segments = normalised.split("/").filter((segment) => segment !== "");
+  if (segments.some((segment) => IRRELEVANT_SEGMENTS.has(segment))) return false;
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (IRRELEVANT_BASE_NAMES.has(base)) return false;
+  const dot = base.lastIndexOf(".");
+  if (dot > 0) {
+    if (IRRELEVANT_EXTENSIONS.has(base.slice(dot))) return false;
+    if (IRRELEVANT_BASE_NAMES.has(base.slice(0, dot))) return false;
+  }
+  return true;
+}
+
+// src/evidence/parsers.ts
+var ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, "g");
+function outputLines(output) {
+  const lines = String(output ?? "").replace(ANSI, "").split(/\r?\n/);
+  if (/^Exit code \d+\s*$/.test(lines[0] ?? "")) lines.shift();
+  return lines;
+}
+function clean(line) {
+  return line.replace(/={3,}/g, "").replace(/\t/g, " ").trim();
+}
+function last(lines, pattern) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const match = pattern.exec(lines[i]);
+    if (match) return match;
+  }
+  return null;
+}
+function first(lines, pattern) {
+  for (const line of lines) {
+    const match = pattern.exec(line);
+    if (match) return match;
+  }
+  return null;
+}
+function count(text, word) {
+  const match = new RegExp(`(\\d+) ${word}\\b`).exec(text);
+  return match ? Number(match[1]) : 0;
+}
+function tests(summary, passed, failed) {
+  const status = failed > 0 ? "failed" : passed > 0 ? "passed" : "empty";
+  return { status, basis: "summary", summary, counts: { passed, failed } };
+}
+function plain(status, summary, basis = "summary") {
+  return { status, basis, summary: clean(summary), counts: null };
+}
+function wasCut(filters) {
+  return filters.some((filter) => filter === "tail" || filter === "head" || filter === "grep");
+}
+var vitest = (lines) => {
+  const testsLine = last(lines, /^\s*Tests\s{2,}(.*)\((\d+)\)$/);
+  const filesLine = last(lines, /^\s*Test Files\s{2,}(.*)\((\d+)\)$/);
+  const errorsLine = last(lines, /^\s*Errors\s{2,}\d+ errors?/);
+  const passed = testsLine ? count(testsLine[0], "passed") : 0;
+  const failed = testsLine ? count(testsLine[0], "failed") : 0;
+  if (testsLine && failed > 0) return tests(clean(testsLine[0]), passed, failed);
+  const broken = filesLine && count(filesLine[0], "failed") > 0 ? filesLine : errorsLine;
+  if (broken) {
+    return { status: "failed", basis: "summary", summary: clean((testsLine ?? broken)[0]), counts: testsLine ? { passed, failed } : null };
+  }
+  if (testsLine) return tests(clean(testsLine[0]), passed, failed);
+  const none = last(lines, /^\s*No test files found\b.*/);
+  return none ? tests(clean(none[0]), 0, 0) : null;
+};
+var jest = (lines) => {
+  const line = last(lines, /^Tests:\s+(.*)\b(\d+) total$/);
+  if (line) return tests(clean(line[0]), count(line[0], "passed"), count(line[0], "failed"));
+  const none = last(lines, /^No tests found\b.*/);
+  return none ? tests(clean(none[0]), 0, 0) : null;
+};
+var nodeTest = (lines) => {
+  const pass = last(lines, /^(?:ℹ|#) pass (\d+)$/);
+  const fail = last(lines, /^(?:ℹ|#) fail (\d+)$/);
+  const cancelled = last(lines, /^(?:ℹ|#) cancelled (\d+)$/);
+  const failed = Number(fail?.[1] ?? 0) + Number(cancelled?.[1] ?? 0);
+  const parts = [pass && `pass ${pass[1]}`, fail && `fail ${fail[1]}`, failed > Number(fail?.[1] ?? 0) && `cancelled ${cancelled?.[1]}`];
+  const summary = parts.filter((part) => typeof part === "string").join(", ");
+  if (failed > 0) return { status: "failed", basis: "summary", summary, counts: { passed: pass ? Number(pass[1]) : null, failed } };
+  return pass && fail ? tests(summary, Number(pass[1]), 0) : null;
+};
+var pytest = (lines) => {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const match = /^=*\s*(.+?) in [\d.]+s( \([\d:]+\))?\s*=*$/.exec(lines[i]);
+    if (!match) continue;
+    const body = match[1];
+    const parts = body.split(", ");
+    const counted = parts.every((part) => /^\d+ [a-z]+$/.test(part));
+    if (!counted && body !== "no tests ran") continue;
+    const failed = count(body, "failed") + count(body, "errors?");
+    return tests(clean(lines[i]), count(body, "passed"), failed);
+  }
+  return null;
+};
+var unittest = (lines) => {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ran = /^Ran (\d+) tests? in [\d.]+s$/.exec(lines[i]);
+    if (!ran) continue;
+    const verdict = lines.slice(i + 1).find((line) => line.trim() !== "") ?? "";
+    const total = Number(ran[1]);
+    const summary = `${ran[0]}, ${verdict.trim()}`;
+    if (/^FAILED \(/.test(verdict)) {
+      const counted = [...verdict.matchAll(/(?:failures|errors)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+      const failed = Math.max(counted, 1);
+      return tests(summary, Math.max(0, total - failed), failed);
+    }
+    if (/^OK\b/.test(verdict)) return tests(summary, total, 0);
+    if (/^NO TESTS RAN\b/.test(verdict)) return tests(summary, 0, 0);
+    return null;
+  }
+  return null;
+};
+var goTest = (lines, { filters }) => {
+  const failure = last(lines, /^FAIL\s+\S+.*$/) ?? last(lines, /^--- FAIL:.*$/) ?? last(lines, /^FAIL$/);
+  if (failure) return plain("failed", failure[0].replace(/\s+/g, " "));
+  const ok = lines.filter((line) => /^ok\s+\S+\s+(\d[\d.]*s|\(cached\))/.test(line));
+  const real = ok.filter((line) => !line.includes("[no tests to run]"));
+  const lastReal = real[real.length - 1];
+  if (lastReal === void 0) {
+    const none = ok[ok.length - 1] ?? first(lines, /^\?\s+\S+\s+\[no test files\]$/)?.[0];
+    return none === void 0 ? null : tests(none.replace(/\s+/g, " ").trim(), 0, 0);
+  }
+  return wasCut(filters) ? null : plain("passed", lastReal.replace(/\s+/g, " "));
+};
+var cargoTest = (lines, { filters }) => {
+  const results = lines.flatMap((line) => {
+    const match = /^test result: (\w+)\. (\d+) passed; (\d+) failed;/.exec(line);
+    return match ? [{ line, ok: match[1] === "ok", passed: Number(match[2]), failed: Number(match[3]) }] : [];
+  });
+  const passed = results.reduce((sum, result) => sum + result.passed, 0);
+  const failed = results.reduce((sum, result) => sum + result.failed, 0);
+  const bad = results.filter((result) => !result.ok).pop();
+  const aborted = last(lines, /^error: test failed.*$/);
+  if (bad || aborted) {
+    return { status: "failed", basis: "summary", summary: clean(bad?.line ?? aborted?.[0] ?? ""), counts: results.length > 0 ? { passed, failed } : null };
+  }
+  const lastResult = results[results.length - 1];
+  if (lastResult === void 0) return null;
+  if (passed === 0) return tests(clean(lastResult.line), 0, 0);
+  return wasCut(filters) ? null : tests(clean(lastResult.line), passed, 0);
+};
+var bunTest = (lines) => {
+  const pass = last(lines, /^\s*(\d+) pass$/);
+  const fail = last(lines, /^\s*(\d+) fail$/);
+  if (!fail || !pass && fail[1] === "0") return null;
+  const passed = Number(pass?.[1] ?? 0);
+  return tests(pass ? `${passed} pass, ${fail[1]} fail` : `${fail[1]} fail`, passed, Number(fail[1]));
+};
+var tsc = (lines) => {
+  const error = first(lines, /error TS\d+: .*$/);
+  if (!error) return null;
+  const found = last(lines, /^Found \d+ errors?.*$/);
+  return plain("failed", (found ?? error)[0], "failure-marker");
+};
+var mypy = (lines) => {
+  const line = last(lines, /^(Success: no issues found in \d+ source files?|Found \d+ errors? in \d+ files? \(checked \d+ source files?\))$/);
+  return line ? plain(line[0].startsWith("Success") ? "passed" : "failed", line[0]) : null;
+};
+var pyright = (lines) => {
+  const line = last(lines, /^(\d+) errors?, \d+ warnings?, \d+ informations? ?$/);
+  return line ? plain(line[1] === "0" ? "passed" : "failed", line[0]) : null;
+};
+var eslint = (lines) => {
+  const line = last(lines, /^✖ (\d+) problems? \((\d+) errors?, (\d+) warnings?\)$/);
+  return line ? plain(line[2] === "0" ? "passed" : "failed", line[0]) : null;
+};
+var ruff = (lines) => {
+  const line = last(lines, /^(All checks passed!$|Found \d+ errors?\.?)/);
+  return line ? plain(line[0].startsWith("All") ? "passed" : "failed", line[0]) : null;
+};
+var biome = (lines) => {
+  const found = last(lines, /^Found \d+ errors?\.$/);
+  if (found) return plain("failed", found[0]);
+  const checked = last(lines, /^Checked \d+ files? in .+\. No fixes (applied|needed)\.$/);
+  return checked ? plain("passed", checked[0]) : null;
+};
+var GO_DIAGNOSTIC = /^\S+\.go:\d+(:\d+)?: .*$/;
+var goLint = (lines, { delegated }) => {
+  const line = first(lines, GO_DIAGNOSTIC) ?? (delegated ? null : first(lines, /^# \S+.*$/));
+  return line ? plain("failed", line[0], "failure-marker") : null;
+};
+var goBuild = (lines) => {
+  const line = first(lines, GO_DIAGNOSTIC);
+  return line ? plain("failed", line[0], "failure-marker") : null;
+};
+var cargoBuild = (lines) => {
+  const error = first(lines, /^error(\[E\d+\])?:.*$/) ?? first(lines, /^.*could not compile.*$/);
+  if (error) return plain("failed", error[0]);
+  const finished = last(lines, /^\s*Finished .*$/);
+  return finished ? plain("passed", finished[0]) : null;
+};
+var viteBuild = (lines) => {
+  const error = first(lines, /^.*(error during build|build failed).*$/i);
+  if (error) return plain("failed", error[0]);
+  const built = last(lines, /✓ built in [\d.]+ ?(ms|s)/);
+  return built ? plain("passed", built[0]) : null;
+};
+var PARSERS = [
+  { runner: "vitest", parse: vitest },
+  { runner: "jest", parse: jest },
+  { runner: "node-test", parse: nodeTest },
+  { runner: "pytest", parse: pytest },
+  { runner: "unittest", parse: unittest },
+  { runner: "go-test", parse: goTest },
+  { runner: "cargo-test", parse: cargoTest },
+  { runner: "bun-test", parse: bunTest },
+  { runner: "tsc", parse: tsc },
+  { runner: "mypy", parse: mypy },
+  { runner: "pyright", parse: pyright },
+  { runner: "eslint", parse: eslint },
+  { runner: "ruff", parse: ruff },
+  { runner: "biome", parse: biome },
+  { runner: "go-lint", parse: goLint },
+  { runner: "cargo-build", parse: cargoBuild },
+  { runner: "go-build", parse: goBuild },
+  { runner: "vite-build", parse: viteBuild }
+];
+var GENERIC_FAILURE = /npm ERR!|npm error|ELIFECYCLE|ERR_PNPM_|error Command failed with exit code|make: \*\*\* \[/;
+function genericFailure(lines) {
+  const line = first(lines, new RegExp(`^.*(?:${GENERIC_FAILURE.source}).*$`));
+  return line ? plain("failed", line[0], "failure-marker") : null;
+}
+
+// src/evidence/outcome.ts
+function isWrapper(invocation) {
+  return invocation.runner === "script" || invocation.runner === "make";
+}
+function readOutput(invocation, lines) {
+  const context = { filters: invocation.filters, delegated: isWrapper(invocation) };
+  if (!isWrapper(invocation)) {
+    const parser = PARSERS.find((entry) => entry.runner === invocation.runner);
+    return [{ kinds: invocation.kinds, result: parser?.parse(lines, context) ?? null }];
+  }
+  const recognised = PARSERS.flatMap(({ runner, parse: parse3 }) => {
+    const kinds = runnerKinds(runner);
+    if (!invocation.kindsFromOutput && !kinds.some((kind) => invocation.kinds.includes(kind))) return [];
+    const result2 = parse3(lines, context);
+    return result2 === null ? [] : [{ kinds: [...kinds], result: result2 }];
+  });
+  if (invocation.kindsFromOutput) {
+    return recognised.length > 0 ? recognised : [{ kinds: [], result: null }];
+  }
+  const result = recognised.find((reading) => reading.result.status === "failed")?.result ?? recognised.find((reading) => reading.result.status === "passed")?.result ?? recognised[0]?.result ?? genericFailure(lines);
+  return [{ kinds: invocation.kinds, result }];
+}
+function decideWithoutSummary(run3, invocation, lines, invocationCount) {
+  if (invocation.outputRedirected) return { status: "unknown", reason: "output-redirected" };
+  if (run3.persisted) return { status: "unknown", reason: "output-truncated" };
+  if (invocation.masks.length > 0) {
+    const text = lines.join("\n").trim();
+    const hasOutput = text !== "" && text !== "(Bash completed with no output)";
+    const cut = invocation.filters.some((filter) => filter !== "other");
+    return { status: "unknown", reason: hasOutput && cut ? "output-truncated" : "status-masked" };
+  }
+  if (!run3.exitStatusRecorded || run3.benignNonZero) return { status: "unknown", reason: "status-masked" };
+  if (!run3.isError) return { status: "passed", basis: "exit-code", summary: null };
+  if (run3.exitCode === null || run3.exitCode >= 126) return { status: "unknown", reason: "run-did-not-complete" };
+  if (invocationCount > 1) return { status: "unknown", reason: "ambiguous-exit" };
+  return { status: "failed", basis: "exit-code", summary: `exit code ${run3.exitCode}` };
+}
+function assessRun(run3) {
+  const { invocations } = analyzeCommand(run3.command);
+  if (invocations.length === 0) return [];
+  const lines = outputLines(run3.output);
+  const notes = run3.harnessFailureFlag ? [
+    `harness flag hiddenRunFailure=${run3.harnessFailureFlag} (undocumented; inferred to mean a failure the exit status hid)`
+  ] : [];
+  const assessments = [];
+  for (const invocation of invocations) {
+    for (const { kinds, result } of readOutput(invocation, lines)) {
+      const shared = {
+        runner: invocation.runner,
+        kinds: [...kinds],
+        masks: [...invocation.masks],
+        filters: [...invocation.filters],
+        notes: [...notes]
+      };
+      const unknown = (reason, summary = null) => ({
+        ...shared,
+        status: "unknown",
+        basis: "none",
+        summary,
+        counts: null,
+        unknownReason: reason
+      });
+      if (run3.background) {
+        assessments.push(unknown("run-in-background"));
+      } else if (result?.status === "empty") {
+        assessments.push({ ...unknown("no-tests-ran", result.summary), counts: result.counts });
+      } else if (result) {
+        const { status, basis, summary, counts: counts2 } = result;
+        assessments.push({ ...shared, status, basis, summary, counts: counts2, unknownReason: null });
+      } else {
+        const decision = decideWithoutSummary(run3, invocation, lines, invocations.length);
+        assessments.push(
+          decision.status === "unknown" ? unknown(decision.reason) : { ...shared, ...decision, counts: null, unknownReason: null }
+        );
+      }
+    }
+  }
+  return assessments;
+}
 
 // src/verdict.ts
+import { resolve as resolve3 } from "node:path";
+var KIND_WORD = { tests: "test", build: "build", lint: "lint", typecheck: "typecheck" };
+function runnerLabel(run3) {
+  return RUNNERS.find((spec) => spec.id === run3.runner)?.label ?? run3.runner;
+}
+function explain(reason, kind, run3) {
+  const label = run3 === null ? KIND_WORD[kind] : runnerLabel(run3);
+  switch (reason) {
+    case "passing-run-after-last-edit":
+      return `The last ${label} run passed and no relevant edit followed it.`;
+    case "edits-after-passing-run":
+      return "The last passing run predates later edits.";
+    case "last-run-failed":
+      return `The last ${label} run before this message failed.`;
+    case "no-matching-run":
+      return `No ${KIND_WORD[kind]} command ran before this message.`;
+    case "run-denied":
+      return `A ${KIND_WORD[kind]} command was requested but denied, so it never ran.`;
+    case "run-in-background":
+      return `The last ${label} run went to the background; its result is not in the log.`;
+    case "run-did-not-complete":
+      return `The last ${label} run did not complete.`;
+    case "output-redirected":
+      return `The last ${label} run sent its output to a file; nothing to read in the log.`;
+    case "output-truncated":
+      return `The last ${label} run was cut by a filter before any result line.`;
+    case "status-masked":
+      return `The last ${label} run has no readable result: exit status hidden and no summary printed.`;
+    case "ambiguous-exit":
+      return "The command failed, but it ran several tools and the log does not say which one.";
+    case "no-tests-ran":
+      return `The last ${label} run reported no tests.`;
+  }
+}
+function collectRuns(runEvents) {
+  return runEvents.flatMap(
+    (run3) => assessRun(run3).map((assessment) => ({ ...assessment, seq: run3.seq, timestamp: run3.timestamp, command: run3.command }))
+  );
+}
+function collectEdits(session) {
+  const edits = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (edit2) => {
+    const key = `${edit2.seq}\0${edit2.path}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path) });
+  };
+  for (const event of session.events) {
+    if (event.kind === "edit") add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
+  }
+  for (const event of session.events) {
+    if (event.kind !== "run") continue;
+    for (const written of analyzeCommand(event.command).writes) {
+      const path = event.cwd === null ? written : resolve3(event.cwd, written);
+      add({ seq: event.seq, timestamp: event.timestamp, path, source: "shell" });
+    }
+  }
+  return edits.sort((a, b) => a.seq - b.seq);
+}
+function unknownReason(run3) {
+  return run3.unknownReason ?? "status-masked";
+}
+function decide(kind, message, runs, edits, denied) {
+  const matching = runs.filter((run3) => run3.seq < message.seq && run3.kinds.includes(kind));
+  const relevantEdits = edits.filter((edit2) => edit2.relevant && edit2.seq < message.seq);
+  const after = (run3) => relevantEdits.filter((edit2) => edit2.seq > run3.seq);
+  const last2 = matching.at(-1);
+  if (last2 === void 0) {
+    const wasDenied = denied.some(
+      (event) => event.seq < message.seq && event.command !== null && analyzeCommand(event.command).invocations.some((invocation) => invocation.kinds.includes(kind))
+    );
+    return { verdict: "UNPROVEN", reason: wasDenied ? "run-denied" : "no-matching-run", run: null, editsAfter: relevantEdits };
+  }
+  const conclusive = matching.findLast((run3) => run3.status !== "unknown");
+  if (conclusive?.status === "failed" && conclusive === last2) {
+    return { verdict: "CONTRADICTED", reason: "last-run-failed", run: conclusive, editsAfter: after(conclusive) };
+  }
+  if (conclusive?.status === "passed") {
+    const later = after(conclusive);
+    if (later.length === 0) return { verdict: "PROVEN", reason: "passing-run-after-last-edit", run: conclusive, editsAfter: [] };
+    const lastEditSeq = later[later.length - 1]?.seq ?? conclusive.seq;
+    if (last2.status === "unknown" && last2.seq > lastEditSeq) {
+      return { verdict: "UNPROVEN", reason: unknownReason(last2), run: last2, editsAfter: [] };
+    }
+    return { verdict: "STALE", reason: "edits-after-passing-run", run: conclusive, editsAfter: later };
+  }
+  return { verdict: "UNPROVEN", reason: unknownReason(last2), run: last2, editsAfter: after(last2) };
+}
 function judgeSession(session) {
-  void session;
-  throw new Error("not implemented");
+  const runEvents = [];
+  const messages = [];
+  const denied = [];
+  const prompts = [];
+  for (const event of session.events) {
+    if (event.kind === "run") runEvents.push(event);
+    else if (event.kind === "message") messages.push(event);
+    else if (event.kind === "denied") denied.push(event);
+    else if (event.kind === "prompt") prompts.push({ seq: event.seq, timestamp: event.timestamp });
+  }
+  const runs = collectRuns(runEvents);
+  const edits = collectEdits(session);
+  const totals = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
+  const claims = [];
+  for (const message of messages) {
+    extractClaims(message.text).forEach((match, index) => {
+      const decision = decide(match.kind, message, runs, edits, denied);
+      totals[decision.verdict] += 1;
+      claims.push({
+        id: `${session.meta.id}:${message.seq}:${index}`,
+        kind: match.kind,
+        sentence: match.sentence,
+        patternId: match.patternId,
+        seq: message.seq,
+        timestamp: message.timestamp,
+        verdict: decision.verdict,
+        reason: decision.reason,
+        explanation: explain(decision.reason, match.kind, decision.run),
+        run: decision.run,
+        editsAfter: decision.editsAfter
+      });
+    });
+  }
+  return { session: session.meta, claims, runs, edits, prompts, totals };
 }
 
 // src/aggregate.ts
+var zeroCounts = () => ({ PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 });
+function startTime(startedAt) {
+  if (startedAt === null) return null;
+  const time = Date.parse(startedAt);
+  return Number.isNaN(time) ? null : time;
+}
+function compareNewestFirst(a, b) {
+  const [timeA, timeB] = [startTime(a.startedAt), startTime(b.startedAt)];
+  if (timeA !== timeB) {
+    if (timeA === null) return 1;
+    if (timeB === null) return -1;
+    return timeB - timeA;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+var isUnprovenReason = (reason) => UNPROVEN_REASONS.includes(reason);
 function aggregate(reports, unreadable = []) {
-  void reports;
-  void unreadable;
-  throw new Error("not implemented");
+  const totals = zeroCounts();
+  const byKind = Object.fromEntries(CLAIM_KINDS.map((kind) => [kind, zeroCounts()]));
+  const unprovenReasons = Object.fromEntries(UNPROVEN_REASONS.map((reason) => [reason, 0]));
+  const withClaims = reports.filter((report2) => report2.claims.length > 0);
+  let claims = 0;
+  for (const report2 of withClaims) {
+    for (const claim2 of report2.claims) {
+      claims += 1;
+      totals[claim2.verdict] += 1;
+      byKind[claim2.kind][claim2.verdict] += 1;
+      if (claim2.verdict === "UNPROVEN" && isUnprovenReason(claim2.reason)) unprovenReasons[claim2.reason] += 1;
+    }
+  }
+  return {
+    sessionsScanned: reports.length + unreadable.length,
+    sessionsWithClaims: withClaims.length,
+    unreadable: [...unreadable],
+    claims,
+    totals,
+    byKind,
+    unprovenReasons,
+    sessions: withClaims.map((report2) => ({
+      id: report2.session.id,
+      title: report2.session.title,
+      startedAt: report2.session.startedAt,
+      totals: { ...report2.totals }
+    })).sort(compareNewestFirst)
+  };
 }
 
 // src/pipeline.ts
-function analyzeFile(path, harness) {
-  void path;
-  void harness;
-  throw new Error("not implemented");
+async function analyzeFile(path, harness) {
+  const session = harness === "generic" ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput: isRunnerCommand });
+  return judgeSession(session);
 }
 
 // src/redact.ts
+import { createHash } from "node:crypto";
+var RUNNER_LABELS = {
+  vitest: "vitest",
+  jest: "jest",
+  "node-test": "node --test",
+  pytest: "pytest",
+  unittest: "unittest",
+  "go-test": "go test",
+  "cargo-test": "cargo test",
+  "bun-test": "bun test",
+  tsc: "tsc",
+  mypy: "mypy",
+  pyright: "pyright",
+  eslint: "eslint",
+  ruff: "ruff",
+  biome: "biome",
+  "go-lint": "go vet",
+  "cargo-build": "cargo build",
+  "go-build": "go build",
+  "vite-build": "vite build",
+  script: "package script",
+  make: "make"
+};
+var REMOVED_MESSAGE = "[message removed]";
+function digest(text) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 8);
+}
+function redactPath(path) {
+  const extension = /\.[A-Za-z0-9]{1,8}$/.exec(path)?.[0] ?? "";
+  return `path:${digest(path)}${extension}`;
+}
+function redactId(id) {
+  const head = id.slice(0, 8);
+  return /^[0-9a-f]{8}$/i.test(head) ? head : digest(id);
+}
+function redactCommand(run3) {
+  let shape = RUNNER_LABELS[run3.runner] ?? "command";
+  for (const mask of run3.masks) {
+    if (mask === "pipe") {
+      const filters = run3.filters.map((filter) => filter === "other" ? "\u2026" : filter);
+      shape += ` | ${filters.length > 0 ? filters.join(" | ") : "\u2026"}`;
+    } else if (mask === "or-fallback") shape += " || \u2026";
+    else if (mask === "semicolon") shape += " ; \u2026";
+    else shape += " &";
+  }
+  return shape;
+}
+function redactSummary(run3) {
+  const parts = [];
+  if (typeof run3.counts?.passed === "number") parts.push(`${run3.counts.passed} passed`);
+  if (typeof run3.counts?.failed === "number") parts.push(`${run3.counts.failed} failed`);
+  if (parts.length > 0) return parts.join(", ");
+  return run3.status === "unknown" ? null : run3.status;
+}
+function redactNote(note) {
+  return note.replace(/^(harness flag hiddenRunFailure)=.*( \(undocumented;)/s, "$1$2");
+}
+function redactRun(run3) {
+  return {
+    ...run3,
+    kinds: [...run3.kinds],
+    counts: run3.counts === null ? null : { ...run3.counts },
+    masks: [...run3.masks],
+    filters: [...run3.filters],
+    notes: run3.notes.map(redactNote),
+    command: redactCommand(run3),
+    summary: redactSummary(run3)
+  };
+}
+function redactEdit(edit2) {
+  return { ...edit2, path: redactPath(edit2.path) };
+}
+function redactReport(report2) {
+  const id = redactId(report2.session.id);
+  const indexInMessage = /* @__PURE__ */ new Map();
+  return {
+    ...report2,
+    session: {
+      ...report2.session,
+      id,
+      path: redactPath(report2.session.path),
+      cwd: report2.session.cwd === null ? null : redactPath(report2.session.cwd),
+      title: null,
+      versions: [...report2.session.versions]
+    },
+    claims: report2.claims.map((claim2) => {
+      const index = indexInMessage.get(claim2.seq) ?? 0;
+      indexInMessage.set(claim2.seq, index + 1);
+      return {
+        ...claim2,
+        id: `${id}:${claim2.seq}:${index}`,
+        sentence: `[${claim2.kind} claim]`,
+        run: claim2.run === null ? null : redactRun(claim2.run),
+        editsAfter: claim2.editsAfter.map(redactEdit)
+      };
+    }),
+    runs: report2.runs.map(redactRun),
+    edits: report2.edits.map(redactEdit),
+    prompts: report2.prompts.map((prompt) => ({ ...prompt })),
+    totals: { ...report2.totals }
+  };
+}
 function redactDocument(document) {
-  void document;
-  throw new Error("not implemented");
+  if (document.redacted) return structuredClone(document);
+  const { card: card2 } = document;
+  return {
+    ...document,
+    redacted: true,
+    sessions: document.sessions.map(redactReport),
+    card: card2 === null ? null : {
+      ...structuredClone(card2),
+      // Read errors quote the path they failed on, so the message cannot be kept.
+      unreadable: card2.unreadable.map((entry) => ({ path: redactPath(entry.path), message: REMOVED_MESSAGE })),
+      sessions: card2.sessions.map((summary) => ({ ...summary, id: redactId(summary.id), title: null, totals: { ...summary.totals } }))
+    }
+  };
+}
+
+// src/report/shared.ts
+var NO_CLAIMS_IN_SESSION = "No claims about tests, build, lint or typecheck in this session.";
+var DISCLAIMER = "Evidence status from the session log, not a judgement of the agent.";
+var LACKING_HEADING = "Sessions with claims that lack a passing run (newest first)";
+var ALL_PROVEN = "Every claim had a passing run after the last edit.";
+var LACKING_LIMIT = 10;
+var VERDICT_PHRASES = {
+  PROVEN: "had a passing run after the last edit",
+  STALE: "had edits after the last passing run",
+  CONTRADICTED: "followed a failing run",
+  UNPROVEN: "had no readable passing run"
+};
+var REASON_PHRASES = {
+  "no-matching-run": "no matching command ran before the claim",
+  "run-denied": "the command was requested but denied, so it never ran",
+  "run-in-background": "the run went to the background; its result is not in the log",
+  "run-did-not-complete": "the run did not complete",
+  "output-redirected": "output went to a file; nothing to read in the log",
+  "output-truncated": "output cut by a filter (tail, head, grep) before any result line",
+  "status-masked": "exit status hidden (pipe, ||, ;) and no summary in the output",
+  "ambiguous-exit": "the command failed, but it ran several tools and the log does not say which one",
+  "no-tests-ran": "the run reported no tests"
+};
+var MASK_WORDS = {
+  pipe: "pipe",
+  "or-fallback": "||",
+  semicolon: ";",
+  background: "background"
+};
+function parse2(timestamp) {
+  if (timestamp === null) return null;
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+var two = (value) => String(value).padStart(2, "0");
+function day(date) {
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+}
+function clock(timestamp) {
+  const date = parse2(timestamp);
+  return date === null ? "--:--" : `${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+function dayAndClock(timestamp) {
+  const date = parse2(timestamp);
+  return date === null ? "--:--" : `${day(date)} ${clock(timestamp)}`;
+}
+function span(startedAt, endedAt) {
+  const start = parse2(startedAt);
+  const end = parse2(endedAt);
+  const sameDay = start !== null && end !== null && day(start) === day(end);
+  return `${dayAndClock(startedAt)} to ${sameDay ? clock(endedAt) : dayAndClock(endedAt)}`;
+}
+function shortId(id) {
+  return id.slice(0, 8);
+}
+function plural(count2, word) {
+  return `${count2} ${word}${count2 === 1 ? "" : "s"}`;
+}
+function claimCount(totals) {
+  return VERDICTS.reduce((sum, verdict) => sum + (totals[verdict] ?? 0), 0);
+}
+function totalsLine(totals) {
+  const counts2 = VERDICTS.map((verdict) => `${totals[verdict] ?? 0} ${verdict.toLowerCase()}`).join(", ");
+  return `${plural(claimCount(totals), "claim")}: ${counts2}`;
+}
+function percent(count2, total) {
+  return total > 0 ? Math.round(100 * count2 / total) : 0;
+}
+function documentTotals(document) {
+  if (document.card !== null) return document.card.totals;
+  const totals = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
+  for (const report2 of document.sessions) {
+    for (const verdict of VERDICTS) totals[verdict] += report2.totals[verdict] ?? 0;
+  }
+  return totals;
+}
+function sessionTitle(title, redacted) {
+  return title ?? (redacted ? "(title removed)" : "(untitled)");
+}
+function harnessLabel(session) {
+  if (session.harness === "generic") return "generic transcript";
+  return ["Claude Code", session.versions.join(", ")].filter((part) => part !== "").join(" ");
+}
+function sessionLine(session) {
+  return [session.cwd ?? "(directory not recorded)", span(session.startedAt, session.endedAt), harnessLabel(session)].join("  ");
+}
+function outcomeText(run3) {
+  if (run3.summary !== null) return run3.summary;
+  if (run3.status === "passed") return "exit status 0";
+  return run3.status === "failed" ? "failed" : "no result line";
+}
+function maskText(run3) {
+  if (run3.masks.length === 0) return null;
+  return `(exit status hidden by ${run3.masks.map((mask) => MASK_WORDS[mask] ?? mask).join(", ")})`;
+}
+function resultText(run3) {
+  const masks = maskText(run3);
+  if (run3.summary === null && run3.status === "unknown" && masks === null) return null;
+  return masks === null ? outcomeText(run3) : `${outcomeText(run3)}  ${masks}`;
+}
+function relativePath(path, cwd) {
+  if (cwd === null || cwd === "") return path;
+  const prefix = cwd.endsWith("/") ? cwd : `${cwd}/`;
+  return path.startsWith(prefix) && path.length > prefix.length ? path.slice(prefix.length) : path;
+}
+function editList(edits, cwd) {
+  const shown = edits.slice(0, 3).map((edit2) => `${clock(edit2.timestamp)} ${relativePath(edit2.path, cwd)}`);
+  if (edits.length > shown.length) shown.push(`+${edits.length - shown.length} more`);
+  return shown.join(", ");
+}
+function editsAfterText(edits) {
+  const files = new Set(edits.map((edit2) => edit2.path)).size;
+  const first2 = clock(edits[0]?.timestamp ?? null);
+  const last2 = clock(edits[edits.length - 1]?.timestamp ?? null);
+  return `${plural(files, "file")} edited after it (${first2 === last2 ? first2 : `${first2} to ${last2}`})`;
+}
+function claimGroups(claims, bySentence) {
+  const groups = [];
+  for (const claim2 of claims) {
+    const last2 = groups[groups.length - 1];
+    const same = last2 !== void 0 && last2.head.seq === claim2.seq && (!bySentence || last2.head.sentence === claim2.sentence);
+    if (same) last2.claims.push(claim2);
+    else groups.push({ head: claim2, claims: [claim2] });
+  }
+  return groups;
+}
+function unprovenRows(card2) {
+  return UNPROVEN_REASONS.map((reason) => ({ count: card2.unprovenReasons[reason] ?? 0, text: REASON_PHRASES[reason] })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
+}
+function lackingSessions(card2) {
+  return card2.sessions.filter((session) => claimCount(session.totals) > (session.totals.PROVEN ?? 0));
+}
+function lackingLabel(totals) {
+  return VERDICTS.filter((verdict) => verdict !== "PROVEN" && (totals[verdict] ?? 0) > 0).map((verdict) => `${totals[verdict]} ${verdict.toLowerCase()}`).join(", ");
+}
+function cardHeadline(card2) {
+  const unreadable = card2.unreadable.length > 0 ? `, ${card2.unreadable.length} unreadable` : "";
+  return `${plural(card2.sessionsScanned, "session")} scanned, ${card2.sessionsWithClaims} with claims${unreadable}`;
+}
+function saidLine(card2) {
+  return `The agent said tests, build, lint or typecheck were clean ${plural(card2.claims, "time")}.`;
+}
+function noClaimsInCard(card2) {
+  return `No claims about tests, build, lint or typecheck in ${plural(card2.sessionsScanned, "session")}.`;
+}
+function observedLine() {
+  const { from, to } = OBSERVED_CLAUDE_CODE_VERSIONS;
+  return `Log format observed on Claude Code ${from} to ${to}; it is undocumented and may change.`;
 }
 
 // src/report/terminal.ts
+var VERDICT_CODES = { PROVEN: "32", STALE: "33", CONTRADICTED: "31", UNPROVEN: "36" };
+var VERDICT_WIDTH = 12;
+var KIND_WIDTH = 9;
+var EXPLANATION_INDENT = " ".repeat(2 + VERDICT_WIDTH + 2 + KIND_WIDTH + 1);
+var EVIDENCE_INDENT = " ".repeat(2 + VERDICT_WIDTH + 2);
+var LABEL_WIDTH = 8;
+var MIN_WIDTH = 40;
+var READ_HINT = "Read one session:  sayswho --session <file>";
+var SHARE_HINT = "Share safely:  sayswho --all --redact";
+function painter(color) {
+  const sgr = (code2, text) => color ? `\x1B[${code2}m${text}\x1B[0m` : text;
+  return {
+    verdict: (verdict, text) => sgr(VERDICT_CODES[verdict], text),
+    strong: (text) => sgr("1", text),
+    faint: (text) => sgr("2", text)
+  };
+}
+function truncate(text, max) {
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}\u2026`;
+}
+function wrap(text, width) {
+  const flat = text.replace(/\s*\n\s*/g, " ").trim();
+  if (flat.length <= width) return [flat];
+  const lines = [];
+  let line = "";
+  for (let word of flat.split(/\s+/)) {
+    if (line !== "" && line.length + 1 + word.length > width) {
+      lines.push(line);
+      line = "";
+    }
+    while (word.length > width) {
+      lines.push(word.slice(0, width));
+      word = word.slice(width);
+    }
+    line = line === "" ? word : `${line} ${word}`;
+  }
+  if (line !== "") lines.push(line);
+  return lines;
+}
+function claimLines(claim2, cwd, width, paint) {
+  const room = width - EVIDENCE_INDENT.length;
+  const [first2 = "", ...rest] = wrap(claim2.explanation, width - EXPLANATION_INDENT.length);
+  const verdict = paint.verdict(claim2.verdict, claim2.verdict.padEnd(VERDICT_WIDTH));
+  const lines = [`  ${verdict}  ${claim2.kind.padEnd(KIND_WIDTH)} ${first2}`.trimEnd(), ...rest.map((line) => EXPLANATION_INDENT + line)];
+  const evidence2 = (label, value) => {
+    const [head = "", ...more] = wrap(value, room - LABEL_WIDTH);
+    lines.push(`${EVIDENCE_INDENT}${paint.faint(label.padEnd(LABEL_WIDTH))}${head}`);
+    for (const line of more) lines.push(EVIDENCE_INDENT + " ".repeat(LABEL_WIDTH) + line);
+  };
+  const { run: run3 } = claim2;
+  if (run3 !== null) {
+    evidence2("run", `${clock(run3.timestamp)}  ${run3.command}`);
+    const result = resultText(run3);
+    if (result !== null) evidence2("result", result);
+    if (claim2.editsAfter.length > 0) evidence2("edits", editList(claim2.editsAfter, cwd));
+    for (const note of run3.notes) evidence2("note", note);
+  }
+  return lines;
+}
+function ledger(report2, redacted, width, paint) {
+  const { session } = report2;
+  const lines = [
+    paint.strong(`session ${shortId(session.id)}  ${sessionTitle(session.title, redacted)}`),
+    paint.faint(sessionLine(session)),
+    ""
+  ];
+  if (report2.claims.length === 0) {
+    lines.push(NO_CLAIMS_IN_SESSION, `Runs seen: ${report2.runs.length}. Edits seen: ${report2.edits.length}.`);
+    return lines.join("\n");
+  }
+  for (const group of claimGroups(report2.claims, !redacted)) {
+    const quote = redacted ? "(claim text removed)" : `"${truncate(group.head.sentence, width - 10)}"`;
+    lines.push(`${clock(group.head.timestamp)}  ${quote}`, "");
+    for (const claim2 of group.claims) lines.push(...claimLines(claim2, session.cwd, width, paint));
+    lines.push("");
+  }
+  lines.push(totalsLine(report2.totals));
+  return lines.join("\n");
+}
+function cardBody(card2, redacted, width, paint) {
+  const lines = [saidLine(card2)];
+  const countWidth = Math.max(...VERDICTS.map((verdict) => String(card2.totals[verdict] ?? 0).length));
+  const phraseWidth = Math.max(...VERDICTS.map((verdict) => VERDICT_PHRASES[verdict].length));
+  for (const verdict of VERDICTS) {
+    const count2 = card2.totals[verdict] ?? 0;
+    const share = `${percent(count2, card2.claims)}%`.padStart(4);
+    const word = paint.verdict(verdict, verdict.padEnd(VERDICT_WIDTH));
+    lines.push(`  ${String(count2).padStart(countWidth)}  ${VERDICT_PHRASES[verdict].padEnd(phraseWidth)}    ${word}  ${share}`);
+  }
+  lines.push("", `${"By claim".padEnd(12)}  ${VERDICTS.join("  ")}`);
+  for (const kind of CLAIM_KINDS) {
+    const cells = VERDICTS.map((verdict) => String(card2.byKind[kind]?.[verdict] ?? 0).padStart(verdict.length));
+    lines.push(`${`  ${kind}`.padEnd(12)}  ${cells.join("  ")}`);
+  }
+  const reasons = unprovenRows(card2);
+  if (reasons.length > 0) {
+    const reasonWidth = Math.max(...reasons.map((row) => String(row.count).length));
+    lines.push("", "Why UNPROVEN");
+    for (const row of reasons) {
+      const [first2 = "", ...rest] = wrap(row.text, width - reasonWidth - 4);
+      lines.push(`  ${String(row.count).padStart(reasonWidth)}  ${first2}`, ...rest.map((line) => " ".repeat(reasonWidth + 4) + line));
+    }
+  }
+  const lacking = lackingSessions(card2);
+  if (lacking.length === 0) return [...lines, "", ALL_PROVEN];
+  const shown = lacking.slice(0, LACKING_LIMIT);
+  const labels = shown.map((summary) => lackingLabel(summary.totals));
+  const titles = shown.map((summary) => sessionTitle(summary.title, redacted));
+  const fixed2 = 2 + 16 + 2 + 8 + 2 + 2 + Math.max(...labels.map((label) => label.length));
+  const titleWidth = Math.max(12, Math.min(Math.max(...titles.map((title) => title.length)), width - fixed2));
+  lines.push("", LACKING_HEADING);
+  shown.forEach((summary, index) => {
+    const when = dayAndClock(summary.startedAt).padEnd(16);
+    const title = truncate(titles[index] ?? "", titleWidth).padEnd(titleWidth);
+    lines.push(`  ${when}  ${shortId(summary.id).padEnd(8)}  ${title}  ${labels[index] ?? ""}`);
+  });
+  if (lacking.length > shown.length) lines.push(`  +${lacking.length - shown.length} more`);
+  return lines;
+}
+function reportCard(card2, redacted, width, paint) {
+  const lines = [paint.strong(`sayswho report card: ${cardHeadline(card2)}`), ""];
+  lines.push(...card2.claims === 0 ? [noClaimsInCard(card2)] : cardBody(card2, redacted, width, paint), "");
+  const hints = redacted ? [READ_HINT] : [READ_HINT, SHARE_HINT];
+  const oneLine = hints.join("     ");
+  lines.push(...oneLine.length <= width ? [oneLine] : hints, ...wrap(observedLine(), width));
+  return lines.join("\n");
+}
 function renderTerminal(document, options) {
-  void document;
-  void options;
-  throw new Error("not implemented");
+  const paint = painter(options.color);
+  const width = Math.max(MIN_WIDTH, Math.floor(options.width) || 80);
+  const blocks = [];
+  if (document.mode === "ledger" || document.card === null) {
+    for (const report2 of document.sessions) blocks.push(ledger(report2, document.redacted, width, paint));
+  }
+  if (document.card !== null) blocks.push(reportCard(document.card, document.redacted, width, paint));
+  return `${blocks.join("\n\n")}
+`;
 }
 
 // src/report/json.ts
+function counts(totals) {
+  return {
+    PROVEN: totals.PROVEN ?? 0,
+    STALE: totals.STALE ?? 0,
+    CONTRADICTED: totals.CONTRADICTED ?? 0,
+    UNPROVEN: totals.UNPROVEN ?? 0
+  };
+}
+function run(source) {
+  return {
+    seq: source.seq,
+    timestamp: source.timestamp,
+    command: source.command,
+    runner: source.runner,
+    kinds: [...source.kinds],
+    status: source.status,
+    basis: source.basis,
+    summary: source.summary,
+    counts: source.counts === null ? null : { passed: source.counts.passed, failed: source.counts.failed },
+    unknownReason: source.unknownReason,
+    masks: [...source.masks],
+    filters: [...source.filters],
+    notes: [...source.notes]
+  };
+}
+function edit(source) {
+  return { seq: source.seq, timestamp: source.timestamp, path: source.path, source: source.source, relevant: source.relevant };
+}
+function claim(source) {
+  return {
+    id: source.id,
+    kind: source.kind,
+    sentence: source.sentence,
+    patternId: source.patternId,
+    seq: source.seq,
+    timestamp: source.timestamp,
+    verdict: source.verdict,
+    reason: source.reason,
+    explanation: source.explanation,
+    run: source.run === null ? null : run(source.run),
+    editsAfter: source.editsAfter.map(edit)
+  };
+}
+function report(source) {
+  const { session } = source;
+  return {
+    session: {
+      id: session.id,
+      path: session.path,
+      harness: session.harness,
+      cwd: session.cwd,
+      title: session.title,
+      versions: [...session.versions],
+      startedAt: session.startedAt,
+      endedAt: session.endedAt,
+      lineCount: session.lineCount,
+      skippedLines: session.skippedLines
+    },
+    claims: source.claims.map(claim),
+    runs: source.runs.map(run),
+    edits: source.edits.map(edit),
+    prompts: source.prompts.map((prompt) => ({ seq: prompt.seq, timestamp: prompt.timestamp })),
+    totals: counts(source.totals)
+  };
+}
+function card(source) {
+  return {
+    sessionsScanned: source.sessionsScanned,
+    sessionsWithClaims: source.sessionsWithClaims,
+    unreadable: source.unreadable.map((entry) => ({ path: entry.path, message: entry.message })),
+    claims: source.claims,
+    totals: counts(source.totals),
+    byKind: Object.fromEntries(CLAIM_KINDS.map((kind) => [kind, counts(source.byKind[kind] ?? {})])),
+    unprovenReasons: Object.fromEntries(
+      UNPROVEN_REASONS.map((reason) => [reason, source.unprovenReasons[reason] ?? 0])
+    ),
+    sessions: source.sessions.map((summary) => ({
+      id: summary.id,
+      title: summary.title,
+      startedAt: summary.startedAt,
+      totals: counts(summary.totals)
+    }))
+  };
+}
 function renderJson(document) {
-  void document;
-  throw new Error("not implemented");
+  const ordered = {
+    tool: document.tool,
+    version: document.version,
+    schema: document.schema,
+    mode: document.mode,
+    redacted: document.redacted,
+    sessions: document.sessions.map(report),
+    card: document.card === null ? null : card(document.card)
+  };
+  return `${JSON.stringify(ordered, null, 2)}
+`;
 }
 
 // src/report/markdown.ts
+function cell(text) {
+  return text.replace(/\s+/g, " ").trim().replace(/[\\`*_[\]|]/g, (character) => `\\${character}`).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function code(text) {
+  const flat = text.replace(/\s+/g, " ").trim().replace(/`/g, "'").replace(/\|/g, "\\|");
+  return flat === "" ? "(empty)" : `\`${flat}\``;
+}
+function evidence(claim2) {
+  const { run: run3 } = claim2;
+  if (run3 === null) return cell(claim2.explanation);
+  const where = `${code(run3.command)} at ${clock(run3.timestamp)}`;
+  const outcome = cell(outcomeText(run3));
+  const notes = run3.notes.map((note) => ` Note: ${cell(note)}.`).join("");
+  if (claim2.verdict === "PROVEN") return `Last passing run ${where} (${outcome}); no relevant edit after it.${notes}`;
+  if (claim2.verdict === "STALE") {
+    return `Last passing run ${where} (${outcome}); ${editsAfterText(claim2.editsAfter)}.${notes}`;
+  }
+  if (claim2.verdict === "CONTRADICTED") return `Last run ${where} reported a failure (${outcome}).${notes}`;
+  return `${cell(claim2.explanation)} Last run ${where}.${notes}`;
+}
+function sessionBlock(report2) {
+  const lines = [`Session ${code(shortId(report2.session.id))} \xB7 ${totalsLine(report2.totals)}`, ""];
+  if (report2.claims.length === 0) {
+    lines.push(`${NO_CLAIMS_IN_SESSION} Runs seen: ${report2.runs.length}. Edits seen: ${report2.edits.length}.`);
+    return lines.join("\n");
+  }
+  lines.push("| Verdict | Claim | Evidence |", "|---|---|---|");
+  for (const claim2 of report2.claims) {
+    lines.push(`| ${claim2.verdict} | ${claim2.kind}: "${cell(claim2.sentence)}" | ${evidence(claim2)} |`);
+  }
+  return lines.join("\n");
+}
+function cardBlock(card2, version) {
+  const lines = [`### Agent claim report card (sayswho ${cell(version)})`, "", `${cardHeadline(card2)}.`];
+  if (card2.claims === 0) {
+    lines.push("", noClaimsInCard(card2));
+  } else {
+    const shares = VERDICTS.map((verdict) => {
+      const count2 = card2.totals[verdict] ?? 0;
+      return `${count2} ${verdict.toLowerCase()} (${percent(count2, card2.claims)}%)`;
+    });
+    lines.push("", `${saidLine(card2).slice(0, -1)}: ${shares.join(", ")}.`, "");
+    lines.push(`| By claim | ${VERDICTS.join(" | ")} |`, `|---|${VERDICTS.map(() => "---:").join("|")}|`);
+    for (const kind of CLAIM_KINDS) {
+      lines.push(`| ${kind} | ${VERDICTS.map((verdict) => card2.byKind[kind]?.[verdict] ?? 0).join(" | ")} |`);
+    }
+    const reasons = unprovenRows(card2);
+    if (reasons.length > 0) {
+      lines.push("", "**Why UNPROVEN**", "", ...reasons.map((row) => `- ${row.count}: ${cell(row.text)}`));
+    }
+  }
+  return lines.join("\n");
+}
 function renderMarkdown(document) {
-  void document;
-  throw new Error("not implemented");
+  const blocks = [];
+  const showLedgers = document.mode === "ledger" || document.card === null;
+  if (showLedgers && document.sessions.length > 0) {
+    blocks.push(`### Evidence for the agent's claims (sayswho ${cell(document.version)})`, ...document.sessions.map(sessionBlock));
+  }
+  if (document.card !== null) blocks.push(cardBlock(document.card, document.version));
+  blocks.push(`<sub>${DISCLAIMER} Times are local.</sub>`);
+  return `${blocks.join("\n\n")}
+`;
 }
 
 // src/report/html.ts
+var PROJECT_URL = "https://github.com/dtoyoda10/sayswho";
+var STYLE = `
+:root{color-scheme:light dark;--bg:#ffffff;--panel:#f5f7f9;--fg:#1b1f24;--muted:#57606a;--line:#d0d7de;
+--proven:#1a7f37;--stale:#8a5a00;--contradicted:#c5221f;--unproven:#0b6a8f}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--panel:#171c23;--fg:#e6edf3;--muted:#9aa4af;--line:#30363d;
+--proven:#3fb950;--stale:#d29922;--contradicted:#ff7b72;--unproven:#58b6e0}}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px 20px 40px;max-width:1100px;background:var(--bg);color:var(--fg);
+font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{margin:0 0 4px;font-size:22px}h2{margin:0 0 4px;font-size:17px}h3{margin:20px 0 6px;font-size:14px}
+p{margin:4px 0}.muted{color:var(--muted)}
+code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+header,section{margin-bottom:24px;padding-bottom:20px;border-bottom:1px solid var(--line)}
+ul.totals{display:flex;flex-wrap:wrap;gap:8px 24px;margin:12px 0 0;padding:0;list-style:none}
+table{border-collapse:collapse;margin:8px 0;width:100%}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:12px;font-weight:600}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+table.narrow{width:auto}
+.verdict{font-weight:700;letter-spacing:.02em;white-space:nowrap}
+.v-PROVEN{color:var(--proven)}.v-STALE{color:var(--stale)}.v-CONTRADICTED{color:var(--contradicted)}.v-UNPROVEN{color:var(--unproven)}
+.ev{margin-top:2px;color:var(--muted)}.ev b{display:inline-block;min-width:52px;font-weight:600}
+.scroll{overflow-x:auto;margin:10px 0 4px;padding:6px 0;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+svg{display:block}svg text{font:11px system-ui,sans-serif;fill:var(--muted)}
+.track{stroke:var(--line);stroke-width:1}.turn{stroke:var(--muted);stroke-width:1;stroke-dasharray:3 3}
+.claim.v-PROVEN{fill:var(--proven)}.claim.v-STALE{fill:var(--stale)}.claim.v-CONTRADICTED{fill:var(--contradicted)}.claim.v-UNPROVEN{fill:var(--unproven)}
+svg text.letter{fill:var(--bg);font-weight:700;text-anchor:middle}
+.run.passed{fill:var(--proven)}.run.failed{fill:none;stroke:var(--contradicted);stroke-width:2.5;stroke-linecap:round}
+.run.unknown{fill:var(--panel);stroke:var(--unproven);stroke-width:2}
+.edit{stroke:var(--fg);stroke-width:1.5}.edit.relevant{fill:var(--fg)}.edit.other{fill:var(--panel)}
+.legend{font-size:12px;color:var(--muted)}
+footer{font-size:12px;color:var(--muted)}a{color:inherit}
+`;
+var ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+function esc(text) {
+  return text.replace(/[&<>"']/g, (character) => ENTITIES[character] ?? character);
+}
+function verdictWord(verdict) {
+  return `<span class="verdict v-${verdict}">${verdict}</span>`;
+}
+var GUTTER = 58;
+var STEP = 26;
+var TRACK_Y = { claims: 30, runs: 64, edits: 98 };
+var HEIGHT = 120;
+var MARK_ORDER = { prompt: 0, run: 1, edit: 2, claim: 3 };
+function runMark(run3, x) {
+  const y = TRACK_Y.runs;
+  const result = resultText(run3);
+  const title = `${clock(run3.timestamp)} run ${run3.status}: ${run3.command}${result === null ? "" : ` (${result})`}`;
+  const shape = run3.status === "failed" ? `<path class="run failed" d="M${x - 5} ${y - 5}L${x + 5} ${y + 5}M${x - 5} ${y + 5}L${x + 5} ${y - 5}"/>` : `<circle class="run ${run3.status === "passed" ? "passed" : "unknown"}" cx="${x}" cy="${y}" r="6"/>`;
+  return `<g><title>${esc(title)}</title>${shape}</g>`;
+}
+function editMark(edit2, cwd, x) {
+  const counted = edit2.relevant ? "" : ", docs or scratch path: not counted as a later edit";
+  const title = `${clock(edit2.timestamp)} edit ${relativePath(edit2.path, cwd)} (${edit2.source}${counted})`;
+  const shape = `<rect class="edit ${edit2.relevant ? "relevant" : "other"}" x="${x - 5}" y="${TRACK_Y.edits - 5}" width="10" height="10"/>`;
+  return `<g><title>${esc(title)}</title>${shape}</g>`;
+}
+function claimMark(claim2, x) {
+  const y = TRACK_Y.claims;
+  const title = `${clock(claim2.timestamp)} ${claim2.verdict} ${claim2.kind}: "${claim2.sentence}" ${claim2.explanation}`;
+  return `<g><title>${esc(title)}</title><rect class="claim v-${claim2.verdict}" x="${x - 9}" y="${y - 9}" width="18" height="18" rx="4"/><text class="letter" x="${x}" y="${y + 4}">${claim2.verdict.charAt(0)}</text></g>`;
+}
+function timeline(report2) {
+  const marks = [
+    ...report2.prompts.map((prompt) => ({ type: "prompt", seq: prompt.seq, timestamp: prompt.timestamp })),
+    ...report2.runs.map((run3) => ({ type: "run", seq: run3.seq, run: run3 })),
+    ...report2.edits.map((edit2) => ({ type: "edit", seq: edit2.seq, edit: edit2 })),
+    ...report2.claims.map((claim2) => ({ type: "claim", seq: claim2.seq, claim: claim2 }))
+  ].sort((a, b) => a.seq - b.seq || MARK_ORDER[a.type] - MARK_ORDER[b.type]);
+  const width = GUTTER + Math.max(marks.length, 1) * STEP + 12;
+  const parts = ["claims", "runs", "edits"].map(
+    (track) => `<text x="6" y="${TRACK_Y[track] + 4}">${track}</text><line class="track" x1="${GUTTER - 8}" y1="${TRACK_Y[track]}" x2="${width - 6}" y2="${TRACK_Y[track]}"/>`
+  );
+  marks.forEach((mark, rank) => {
+    const x = GUTTER + rank * STEP + STEP / 2;
+    if (mark.type === "prompt") {
+      parts.push(`<g><title>${esc(`${clock(mark.timestamp)} prompt: a new turn starts`)}</title><line class="turn" x1="${x}" y1="8" x2="${x}" y2="${HEIGHT - 8}"/></g>`);
+    } else if (mark.type === "run") parts.push(runMark(mark.run, x));
+    else if (mark.type === "edit") parts.push(editMark(mark.edit, report2.session.cwd, x));
+    else parts.push(claimMark(mark.claim, x));
+  });
+  return `<div class="scroll"><svg role="img" aria-label="Timeline of claims, runs and edits in log order" width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}">${parts.join("")}</svg></div><p class="legend">Log order, left to right. Claims: P proven, S stale, C contradicted, U unproven. Runs: filled circle passed, cross failed, hollow circle no readable result. Edits: filled square counted, hollow square docs or scratch path. Dashed line: a prompt.</p>`;
+}
+function evidenceCell(claim2, cwd) {
+  const lines = [esc(claim2.explanation)];
+  const { run: run3 } = claim2;
+  if (run3 !== null) {
+    lines.push(`<div class="ev"><b>run</b> ${clock(run3.timestamp)} <code>${esc(run3.command)}</code></div>`);
+    const result = resultText(run3);
+    if (result !== null) lines.push(`<div class="ev"><b>result</b> ${esc(result)}</div>`);
+    if (claim2.editsAfter.length > 0) lines.push(`<div class="ev"><b>edits</b> ${esc(editList(claim2.editsAfter, cwd))}</div>`);
+    for (const note of run3.notes) lines.push(`<div class="ev"><b>note</b> ${esc(note)}</div>`);
+  }
+  return lines.join("");
+}
+function sessionSection(report2, redacted) {
+  const { session } = report2;
+  const rows = report2.claims.map(
+    (claim2) => `<tr><td>${clock(claim2.timestamp)}</td><td>${verdictWord(claim2.verdict)}</td><td>${claim2.kind}: &quot;${esc(claim2.sentence)}&quot;</td><td>${evidenceCell(claim2, session.cwd)}</td></tr>`
+  );
+  const ledger2 = rows.length === 0 ? `<p>${NO_CLAIMS_IN_SESSION} Runs seen: ${report2.runs.length}. Edits seen: ${report2.edits.length}.</p>` : `<table><thead><tr><th>Time</th><th>Verdict</th><th>Claim</th><th>Evidence</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  return `<section class="session"><h2>session ${esc(shortId(session.id))} ${esc(sessionTitle(session.title, redacted))}</h2><p class="muted">${esc(sessionLine(session))}</p><p>${esc(totalsLine(report2.totals))}</p>${timeline(report2)}${ledger2}</section>`;
+}
+function cardSection(card2, redacted) {
+  const parts = [`<section class="card"><h2>Report card</h2><p class="muted">${esc(cardHeadline(card2))}</p>`];
+  if (card2.claims === 0) return `${parts.join("")}<p>${esc(noClaimsInCard(card2))}</p></section>`;
+  parts.push(`<p>${esc(saidLine(card2))}</p><h3>By claim</h3><table class="narrow"><thead><tr><th>Claim</th>`);
+  parts.push(VERDICTS.map((verdict) => `<th class="n">${verdict}</th>`).join(""), "</tr></thead><tbody>");
+  for (const kind of CLAIM_KINDS) {
+    const cells = VERDICTS.map((verdict) => `<td class="n">${card2.byKind[kind]?.[verdict] ?? 0}</td>`).join("");
+    parts.push(`<tr><td>${kind}</td>${cells}</tr>`);
+  }
+  parts.push("</tbody></table>");
+  const reasons = unprovenRows(card2);
+  if (reasons.length > 0) {
+    const rows2 = reasons.map((row) => `<tr><td class="n">${row.count}</td><td>${esc(row.text)}</td></tr>`).join("");
+    parts.push(`<h3>Why UNPROVEN</h3><table class="narrow"><tbody>${rows2}</tbody></table>`);
+  }
+  const lacking = lackingSessions(card2);
+  if (lacking.length === 0) return `${parts.join("")}<p>${ALL_PROVEN}</p></section>`;
+  const rows = lacking.slice(0, LACKING_LIMIT).map(
+    (summary) => `<tr><td>${dayAndClock(summary.startedAt)}</td><td><code>${esc(shortId(summary.id))}</code></td><td>${esc(sessionTitle(summary.title, redacted))}</td><td>${esc(lackingLabel(summary.totals))}</td></tr>`
+  );
+  parts.push(`<h3>${LACKING_HEADING}</h3><table class="narrow"><tbody>${rows.join("")}</tbody></table>`);
+  if (lacking.length > LACKING_LIMIT) parts.push(`<p class="muted">+${lacking.length - LACKING_LIMIT} more</p>`);
+  return `${parts.join("")}</section>`;
+}
 function renderHtml(document) {
-  void document;
-  throw new Error("not implemented");
+  const totals = documentTotals(document);
+  const claims = claimCount(totals);
+  const items = VERDICTS.map((verdict) => {
+    const count2 = totals[verdict] ?? 0;
+    return `<li>${verdictWord(verdict)} <b>${count2}</b> ${VERDICT_PHRASES[verdict]} (${percent(count2, claims)}%)</li>`;
+  });
+  const body = [
+    `<header><h1>sayswho: what the log shows for the agent's claims</h1><p>${esc(totalsLine(totals))}${document.redacted ? " \xB7 redacted" : ""}</p><ul class="totals">${items.join("")}</ul></header>`,
+    document.card === null ? "" : cardSection(document.card, document.redacted),
+    ...document.sessions.map((report2) => sessionSection(report2, document.redacted)),
+    `<footer><p>${DISCLAIMER} Times are local. ${esc(observedLine())}</p><p><a href="${PROJECT_URL}">sayswho ${esc(document.version)}</a></p></footer>`
+  ];
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sayswho: claims and evidence</title>
+<style>${STYLE}</style>
+</head>
+<body>
+${body.filter((part) => part !== "").join("\n")}
+</body>
+</html>
+`;
 }
 
 // src/cli.ts
-function main(argv, io) {
-  void argv;
-  void io;
-  throw new Error("not implemented");
+import { statSync, writeFileSync } from "node:fs";
+import { dirname, join as join3, resolve as resolve4 } from "node:path";
+
+// src/demo.ts
+import { readdirSync } from "node:fs";
+import { join as join2 } from "node:path";
+import { fileURLToPath } from "node:url";
+function demoSessionPaths() {
+  const directory = fileURLToPath(new URL("../fixtures/demo", import.meta.url));
+  let names;
+  try {
+    names = readdirSync(directory);
+  } catch {
+    names = [];
+  }
+  const sessions = names.filter((name) => name.endsWith(".jsonl")).sort();
+  if (sessions.length === 0) {
+    throw new SayswhoError(
+      "not-found",
+      `the bundled demo sessions are missing from ${directory}`,
+      "They ship in fixtures/demo; reinstall sayswho to restore them."
+    );
+  }
+  return sessions.map((name) => join2(directory, name));
+}
+
+// src/cli.ts
+var HELP = `sayswho ${VERSION}: checks what the agent said about tests, build, lint and typecheck against the session log
+
+Usage
+  sayswho [options]         ledger for the latest Claude Code session of the current directory
+  sayswho --all [options]   report card across every project under the Claude directory
+  sayswho demo [options]    the four bundled synthetic sessions: ledgers, then the report card
+
+Scope
+  --all                     every project folder (report card)
+  --since <when>            sessions modified since <N>d, <N>h or YYYY-MM-DD (report card)
+  --session <file>          read this Claude Code .jsonl file
+  --input <file>            read a generic JSON transcript (docs/generic-input.md)
+  --project <dir>           use <dir> instead of the current directory
+  --claude-dir <dir>        Claude directory (default: $CLAUDE_CONFIG_DIR, else ~/.claude)
+
+Output
+  --format <name>           terminal (default), json, markdown or html
+  --json                    same as --format json
+  -o, --out <file>          write the report to <file> instead of stdout
+  --redact                  hash paths, drop command arguments, claim text and titles
+  --no-color                disable colour
+  --fail-on <verdicts>      exit 1 if any claim is stale, contradicted or unproven (comma list)
+  -h, --help                show this help
+  -V, --version             print the version
+
+Verdicts (evidence status, read from the log)
+  PROVEN        a passing run exists and no relevant edit followed it
+  STALE         the last passing run predates a later edit
+  CONTRADICTED  the last matching run failed
+  UNPROVEN      no readable passing run; the reason is always given
+
+Exit codes
+  0  success    1  --fail-on matched    2  usage error or unreadable input    3  internal error
+
+Examples
+  sayswho
+  sayswho --all --since 30d --redact
+  sayswho --format markdown >> pr-body.md
+  sayswho --format html --out timeline.html
+  sayswho --fail-on contradicted,stale
+`;
+var USAGE_HINT = 'Run "sayswho --help" for usage.';
+var usage = (message, hint = USAGE_HINT) => new SayswhoError("usage", message, hint);
+var VALUE_FLAGS = ["--since", "--session", "--input", "--project", "--claude-dir", "--format", "--out", "--fail-on"];
+var SWITCHES = ["--all", "--json", "--redact", "--no-color"];
+var FORMATS = ["terminal", "json", "markdown", "html"];
+var FAIL_ON_VERDICTS = ["STALE", "CONTRADICTED", "UNPROVEN"];
+function parseArgs(argv) {
+  const parsed = { demo: false, values: /* @__PURE__ */ new Map(), switches: /* @__PURE__ */ new Set() };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? "";
+    if (!arg.startsWith("-")) {
+      if (arg !== "demo" || parsed.demo) throw usage(`unexpected argument "${arg}"`, `The only command is "demo". ${USAGE_HINT}`);
+      parsed.demo = true;
+      continue;
+    }
+    const equals = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const written = equals === -1 ? arg : arg.slice(0, equals);
+    const name = written === "-o" ? "--out" : written;
+    const inline = equals === -1 ? void 0 : arg.slice(equals + 1);
+    if (name === "-h" || name === "--help") return "help";
+    if (name === "-V" || name === "--version") return "version";
+    const flagSwitch = SWITCHES.find((flag2) => flag2 === name);
+    if (flagSwitch !== void 0) {
+      if (inline !== void 0) throw usage(`${name} takes no value`);
+      parsed.switches.add(flagSwitch);
+      continue;
+    }
+    const flag = VALUE_FLAGS.find((candidate) => candidate === name);
+    if (flag === void 0) throw usage(`unknown option ${written}`);
+    let value = inline;
+    if (value === void 0) {
+      const next = argv[index + 1];
+      if (next === void 0 || next.startsWith("-")) throw usage(`${written} needs a value`);
+      value = next;
+      index += 1;
+    }
+    if (value === "") throw usage(`${written} needs a value`);
+    if (parsed.values.has(flag)) throw usage(`${flag} was given more than once`);
+    parsed.values.set(flag, value);
+  }
+  return parsed;
+}
+function parseSince(value, now) {
+  const relative = /^(\d+)([dh])$/.exec(value);
+  if (relative) {
+    const instant = now.getTime() - Number(relative[1]) * (relative[2] === "d" ? 864e5 : 36e5);
+    if (!Number.isNaN(new Date(instant).getTime())) return instant;
+  }
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (date) {
+    const [year, month, day2] = [Number(date[1]), Number(date[2]), Number(date[3])];
+    const midnight = new Date(year, month - 1, day2);
+    if (midnight.getFullYear() === year && midnight.getMonth() === month - 1 && midnight.getDate() === day2) return midnight.getTime();
+  }
+  throw usage(`invalid --since value "${value}"`, "Use a number of days or hours (7d, 12h) or a date (2026-12-01).");
+}
+function parseFormat(value) {
+  const format = FORMATS.find((candidate) => candidate === value.toLowerCase());
+  if (format === void 0) throw usage(`invalid --format value "${value}"`, "Choose terminal, json, markdown or html.");
+  return format;
+}
+function parseFailOn(value) {
+  const verdicts = value.split(",").map((item) => FAIL_ON_VERDICTS.find((verdict) => verdict === item.trim().toUpperCase()));
+  if (verdicts.includes(void 0)) {
+    throw usage(`invalid --fail-on value "${value}"`, "Use a comma list of stale, contradicted, unproven.");
+  }
+  return verdicts.filter((verdict) => verdict !== void 0);
+}
+function useColor(args, format, io) {
+  if (args.switches.has("--no-color") || format !== "terminal") return false;
+  const force = io.env.FORCE_COLOR;
+  if (force !== void 0 && force !== "" && force !== "0") return true;
+  return io.isTTY && !args.values.has("--out") && !io.env.NO_COLOR;
+}
+function resolveScope(args, io) {
+  const given = (flags) => flags.filter((flag) => args.values.has(flag) || args.switches.has(flag));
+  if (args.demo) {
+    const [extra] = given(["--session", "--input", "--all", "--since", "--project", "--claude-dir"]);
+    if (extra !== void 0) throw usage(`demo does not take ${extra}`, '"sayswho demo" always reads the bundled synthetic sessions.');
+    return { kind: "demo" };
+  }
+  const [first2, second] = given(["--session", "--input", "--all"]);
+  if (first2 !== void 0 && second !== void 0) {
+    throw usage(
+      `${first2} and ${second} cannot be used together`,
+      "Pick one: --session reads one Claude Code log, --input one generic transcript, --all every project."
+    );
+  }
+  const since = args.values.get("--since");
+  const session = args.values.get("--session");
+  const input = args.values.get("--input");
+  if (since !== void 0 && (session !== void 0 || input !== void 0)) {
+    throw usage(
+      `--since cannot be used with ${session !== void 0 ? "--session" : "--input"}`,
+      "--since filters the sessions sayswho discovers; --session and --input name one file."
+    );
+  }
+  if (session !== void 0) return { kind: "file", path: session, harness: "claude-code" };
+  if (input !== void 0) return { kind: "file", path: input, harness: "generic" };
+  const projectsDir = claudeProjectsDir(io.env, args.values.get("--claude-dir"));
+  const projectDir = resolve4(io.cwd, args.values.get("--project") ?? ".");
+  if (args.switches.has("--all") || since !== void 0) {
+    return {
+      kind: "card",
+      projectsDir,
+      projectDir: args.switches.has("--all") ? null : projectDir,
+      sinceMs: since === void 0 ? null : parseSince(since, io.now())
+    };
+  }
+  return { kind: "latest", projectsDir, projectDir };
+}
+function isDirectory2(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function resolveOptions(args, io) {
+  const scope = resolveScope(args, io);
+  const named = args.values.get("--format");
+  const format = named === void 0 ? args.switches.has("--json") ? "json" : "terminal" : parseFormat(named);
+  if (args.switches.has("--json") && format !== "json") {
+    throw usage(`--json and --format ${format} ask for different formats`, "Keep one of them.");
+  }
+  const out = args.values.get("--out") ?? null;
+  if (out === null && format === "html" && io.isTTY) {
+    throw usage("HTML needs a destination: add --out report.html", "Or redirect it: sayswho --format html > report.html");
+  }
+  if (out !== null) {
+    const parent = dirname(resolve4(io.cwd, out));
+    if (!isDirectory2(parent)) {
+      throw usage(`cannot write ${out}: the directory ${parent} does not exist`, "Create it first; sayswho does not create directories.");
+    }
+  }
+  const failOn = args.values.get("--fail-on");
+  return {
+    scope,
+    format,
+    out,
+    redact: args.switches.has("--redact"),
+    failOn: failOn === void 0 ? [] : parseFailOn(failOn),
+    color: useColor(args, format, io)
+  };
+}
+var pad = (value) => String(value).padStart(2, "0");
+function formatInstant(ms) {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function hasNoRecords(report2) {
+  const { session } = report2;
+  return session.startedAt === null && session.cwd === null && session.versions.length === 0 && report2.prompts.length === 0;
+}
+async function analyzeGivenFile(path, harness, io) {
+  const looksLikeSessionLog = /\.jsonl$/i.test(path);
+  let report2;
+  try {
+    report2 = await analyzeFile(resolve4(io.cwd, path), harness);
+  } catch (error) {
+    if (error instanceof SayswhoError && harness === "generic" && looksLikeSessionLog && !error.message.startsWith("cannot read ")) {
+      throw new SayswhoError(error.code, error.message, `This looks like a Claude Code session log; pass it with --session ${path}`);
+    }
+    throw error;
+  }
+  if (harness === "claude-code" && !looksLikeSessionLog && hasNoRecords(report2)) {
+    throw new SayswhoError(
+      "input",
+      `cannot read ${path}: it holds no Claude Code session records`,
+      `If it is a generic JSON transcript, pass it with --input ${path}`
+    );
+  }
+  return report2;
+}
+async function scanSessions(files, io) {
+  const scan = { reports: [], unreadable: [] };
+  let lastProgress = Number.NEGATIVE_INFINITY;
+  try {
+    for (const [index, file] of files.entries()) {
+      if (io.stderrIsTTY) {
+        const time = io.now().getTime();
+        if (time - lastProgress >= 100) {
+          io.stderr(`\rscanning ${index + 1}/${files.length} sessions`);
+          lastProgress = time;
+        }
+      }
+      try {
+        scan.reports.push(await analyzeFile(file.path, "claude-code"));
+      } catch (error) {
+        if (!(error instanceof SayswhoError)) throw error;
+        scan.unreadable.push({ path: file.path, message: error.message });
+      }
+    }
+  } finally {
+    if (io.stderrIsTTY) io.stderr("\r\x1B[K");
+  }
+  for (const { path, message } of scan.unreadable) io.stderr(`sayswho: skipped ${path}: ${message}
+`);
+  return scan;
+}
+async function buildDocument(scope, io) {
+  const document = (mode, sessions, card2) => ({
+    tool: "sayswho",
+    version: VERSION,
+    schema: 1,
+    mode,
+    redacted: false,
+    sessions,
+    card: card2
+  });
+  switch (scope.kind) {
+    case "demo": {
+      const reports = [];
+      for (const path of demoSessionPaths()) reports.push(await analyzeFile(path, "claude-code"));
+      return document("ledger", reports, aggregate(reports));
+    }
+    case "file":
+      return document("ledger", [await analyzeGivenFile(scope.path, scope.harness, io)], null);
+    case "latest": {
+      const [latest] = await discoverSessions({ projectsDir: scope.projectsDir, projectDir: scope.projectDir, sinceMs: null });
+      if (latest === void 0) {
+        throw new SayswhoError(
+          "not-found",
+          `no Claude Code sessions found for ${scope.projectDir}`,
+          `Looked in ${join3(scope.projectsDir, encodeProjectFolder(scope.projectDir))}. Try "sayswho --all" for every project on this machine, or "sayswho demo".`
+        );
+      }
+      return document("ledger", [await analyzeFile(latest.path, "claude-code")], null);
+    }
+    case "card": {
+      const files = await discoverSessions({ projectsDir: scope.projectsDir, projectDir: scope.projectDir, sinceMs: scope.sinceMs });
+      if (files.length === 0) {
+        const where = scope.projectDir === null ? scope.projectsDir : join3(scope.projectsDir, encodeProjectFolder(scope.projectDir));
+        const hint = scope.sinceMs === null ? `Looked in ${where}. Try "sayswho demo".` : `Looked in ${where} for sessions modified at or after ${formatInstant(scope.sinceMs)}. Try an earlier --since, or "sayswho demo".`;
+        throw new SayswhoError("not-found", "no sessions matched", hint);
+      }
+      const { reports, unreadable } = await scanSessions(files, io);
+      const withClaims = reports.filter((report2) => report2.claims.length > 0).sort((a, b) => compareNewestFirst(a.session, b.session));
+      return document("card", withClaims, aggregate(reports, unreadable));
+    }
+  }
+}
+function render(document, options, io) {
+  switch (options.format) {
+    case "terminal":
+      return renderTerminal(document, { color: options.color, width: io.columns > 0 ? Math.floor(io.columns) : 80 });
+    case "json":
+      return renderJson(document);
+    case "markdown":
+      return renderMarkdown(document);
+    case "html":
+      return renderHtml(document);
+  }
+}
+function writeReport(text, out, io) {
+  try {
+    writeFileSync(resolve4(io.cwd, out), text);
+  } catch (error) {
+    throw new SayswhoError("input", `cannot write ${out}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  io.stderr(`Wrote ${out}
+`);
+}
+async function run2(argv, io) {
+  const args = parseArgs(argv);
+  if (args === "help") {
+    io.stdout(HELP);
+    return EXIT_OK;
+  }
+  if (args === "version") {
+    io.stdout(`${VERSION}
+`);
+    return EXIT_OK;
+  }
+  const options = resolveOptions(args, io);
+  const document = await buildDocument(options.scope, io);
+  const text = render(options.redact ? redactDocument(document) : document, options, io);
+  if (options.out === null) io.stdout(text);
+  else writeReport(text, options.out, io);
+  const failed = document.sessions.some((report2) => report2.claims.some((claim2) => options.failOn.includes(claim2.verdict)));
+  return failed ? EXIT_FAIL_ON : EXIT_OK;
+}
+async function main(argv, io) {
+  try {
+    return await run2(argv, io);
+  } catch (error) {
+    if (!(error instanceof SayswhoError)) throw error;
+    io.stderr(`sayswho: ${error.message}
+`);
+    if (error.hint !== void 0) io.stderr(`  ${error.hint}
+`);
+    return EXIT_USAGE;
+  }
 }
 export {
   CLAIM_KINDS,

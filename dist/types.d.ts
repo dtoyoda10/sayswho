@@ -270,10 +270,12 @@ export interface RenderOptions {
     /** Terminal width in columns; renderers wrap or truncate to it. */
     width: number;
 }
+/** Environment variables, typed structurally so the published declarations need no `@types/node`. */
+export type Environment = Readonly<Record<string, string | undefined>>;
 export interface CliIo {
     stdout: (text: string) => void;
     stderr: (text: string) => void;
-    env: NodeJS.ProcessEnv;
+    env: Environment;
     cwd: string;
     /** stdout is a terminal. */
     isTTY: boolean;
