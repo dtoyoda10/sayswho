@@ -268,8 +268,7 @@ The exact rules are in [docs/claims.md](docs/claims.md) and [docs/verdicts.md](d
   bottom of [docs/claim-accuracy.md](docs/claim-accuracy.md).
 - **Linux and macOS.** The CI workflow runs the tool on both. Session discovery on Windows is untested.
 
-Before release the verdicts were audited by hand against real sessions: 151 sessions, 201 claims, 50 verdicts
-sampled. Before the fixes, 2 of 2 sampled `CONTRADICTED` and 9 of 15 sampled `STALE` verdicts were wrong (3
+Before release the verdicts were audited by hand against real sessions: 50 verdicts sampled. Before the fixes, 2 of 2 sampled `CONTRADICTED` and 9 of 15 sampled `STALE` verdicts were wrong (3
 more unclear), as were 3 of 18 `PROVEN` (found by a targeted count check, not a random sample) and 3 of 15
 `UNPROVEN`. Each error pattern was reproduced as a synthetic session under `fixtures/audit/` and either fixed or
 turned into `UNPROVEN` with a reason; the remaining verdicts were not audited one by one, so expect some errors.
