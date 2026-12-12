@@ -340,6 +340,16 @@ describe('input errors', () => {
     });
   });
 
+  test('a subdirectory of a project with sessions is pointed at the project', async () => {
+    scripted.discoverSessions.mockImplementation((query: { projectDir: string | null }) =>
+      Promise.resolve(query.projectDir === '/home/dev' ? [{ path: '/x.jsonl' }] : []),
+    );
+    const result = await cli([]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('There are sessions for /home/dev: run "sayswho --project /home/dev".');
+    expect(result.stderr).not.toContain('--all');
+  });
+
   test('a missing projects directory is reported as discovery reports it', async () => {
     scripted.discoverSessions.mockRejectedValue(
       new SayswhoError('not-found', `no Claude Code logs at ${PROJECTS}`, 'Pass --claude-dir if your Claude directory is elsewhere, or try "sayswho demo".'),
