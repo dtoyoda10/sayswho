@@ -1,0 +1,221 @@
+{"text": "All 212 tests pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "The full test suite passes.", "claims": ["tests"], "category": "assertion"}
+{"text": "All tests are passing.", "claims": ["tests"], "category": "assertion"}
+{"text": "212/212 tests passing.", "claims": ["tests"], "category": "assertion"}
+{"text": "Tests pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "The test suite is green.", "claims": ["tests"], "category": "assertion"}
+{"text": "`npm test` passes.", "claims": ["tests"], "category": "assertion"}
+{"text": "pytest is green.", "claims": ["tests"], "category": "assertion"}
+{"text": "48 passed, 0 failed.", "claims": ["tests"], "category": "assertion"}
+{"text": "All 87 tests passed with the new retry logic in place.", "claims": ["tests"], "category": "assertion"}
+{"text": "Every test in the suite passes now.", "claims": ["tests"], "category": "assertion"}
+{"text": "The entire suite is green.", "claims": ["tests"], "category": "assertion"}
+{"text": "I ran the whole test suite and everything passed.", "claims": ["tests"], "category": "assertion"}
+{"text": "Fixed the off-by-one in pagination. All 64 tests pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "The test suite passes: 131 of 131.", "claims": ["tests"], "category": "assertion"}
+{"text": "`go test ./...` passes.", "claims": ["tests"], "category": "assertion"}
+{"text": "`cargo test` succeeds.", "claims": ["tests"], "category": "assertion"}
+{"text": "vitest is green.", "claims": ["tests"], "category": "assertion"}
+{"text": "The tests now pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "Tests are green.", "claims": ["tests"], "category": "assertion"}
+{"text": "All specs pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "33 tests pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "Done. The suite ran with 301 passed and 0 failed.", "claims": ["tests"], "category": "assertion"}
+{"text": "The complete test suite passed on the final run.", "claims": ["tests"], "category": "assertion"}
+{"text": "Renamed the helper and updated its callers; all tests still pass.", "claims": ["tests"], "category": "assertion"}
+{"text": "jest passes.", "claims": ["tests"], "category": "assertion"}
+{"text": "Full suite green: 540 passed.", "claims": ["tests"], "category": "assertion"}
+{"text": "`pnpm test` exits 0.", "claims": ["tests"], "category": "assertion"}
+{"text": "`make test` is clean.", "claims": ["tests"], "category": "assertion"}
+{"text": "The test suite passes locally.", "claims": ["tests"], "category": "assertion"}
+{"text": "All tests pass on the final run.", "claims": ["tests"], "category": "assertion"}
+{"text": "The test suite is passing.", "claims": ["tests"], "category": "assertion"}
+{"text": "18 of 18 tests passed.", "claims": ["tests"], "category": "assertion"}
+{"text": "With the fix in place, `pytest` passes.", "claims": ["tests"], "category": "assertion"}
+{"text": "Summary: the rounding bug is fixed and all 95 tests are green.", "claims": ["tests"], "category": "assertion"}
+{"text": "The build succeeds.", "claims": ["build"], "category": "assertion"}
+{"text": "It compiles cleanly.", "claims": ["build"], "category": "assertion"}
+{"text": "`npm run build` succeeds.", "claims": ["build"], "category": "assertion"}
+{"text": "The build passes.", "claims": ["build"], "category": "assertion"}
+{"text": "Build is green.", "claims": ["build"], "category": "assertion"}
+{"text": "The project builds successfully.", "claims": ["build"], "category": "assertion"}
+{"text": "The production build completed without errors.", "claims": ["build"], "category": "assertion"}
+{"text": "`cargo build` succeeds.", "claims": ["build"], "category": "assertion"}
+{"text": "The crate compiles without warnings.", "claims": ["build"], "category": "assertion"}
+{"text": "Compilation succeeds.", "claims": ["build"], "category": "assertion"}
+{"text": "`go build ./...` exits 0.", "claims": ["build"], "category": "assertion"}
+{"text": "The build is clean.", "claims": ["build"], "category": "assertion"}
+{"text": "Lint is clean.", "claims": ["lint"], "category": "assertion"}
+{"text": "ESLint passes.", "claims": ["lint"], "category": "assertion"}
+{"text": "No lint errors.", "claims": ["lint"], "category": "assertion"}
+{"text": "The linter is happy.", "claims": ["lint"], "category": "assertion"}
+{"text": "ruff is clean.", "claims": ["lint"], "category": "assertion"}
+{"text": "Linting passes.", "claims": ["lint"], "category": "assertion"}
+{"text": "`npm run lint` reports no errors.", "claims": ["lint"], "category": "assertion"}
+{"text": "clippy is clean.", "claims": ["lint"], "category": "assertion"}
+{"text": "Zero ESLint errors.", "claims": ["lint"], "category": "assertion"}
+{"text": "The code is lint-clean.", "claims": ["lint"], "category": "assertion"}
+{"text": "golangci-lint passes.", "claims": ["lint"], "category": "assertion"}
+{"text": "Moved the handlers into their own module. Lint is still clean.", "claims": ["lint"], "category": "assertion"}
+{"text": "Typecheck is clean.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "tsc passes.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "No type errors.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "mypy is clean.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "The type check passes.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "pyright passes.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "Type checking passes.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "`tsc --noEmit` is clean.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "It typechecks cleanly.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "0 type errors.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "Types check out.", "claims": ["typecheck"], "category": "assertion"}
+{"text": "All 212 tests pass and lint is clean.", "claims": ["tests", "lint"], "category": "assertion"}
+{"text": "Tests, lint and typecheck all pass.", "claims": ["tests", "lint", "typecheck"], "category": "assertion"}
+{"text": "The build succeeds and all tests pass.", "claims": ["build", "tests"], "category": "assertion"}
+{"text": "Typecheck is clean and lint passes.", "claims": ["typecheck", "lint"], "category": "assertion"}
+{"text": "Build and tests both pass.", "claims": ["build", "tests"], "category": "assertion"}
+{"text": "Lint and typecheck are clean.", "claims": ["lint", "typecheck"], "category": "assertion"}
+{"text": "All tests pass, the build succeeds and ESLint is clean.", "claims": ["tests", "build", "lint"], "category": "assertion"}
+{"text": "tsc passes and the full test suite is green.", "claims": ["typecheck", "tests"], "category": "assertion"}
+{"text": "Tests, build, lint and typecheck all pass.", "claims": ["tests", "build", "lint", "typecheck"], "category": "assertion"}
+{"text": "No lint errors and no type errors.", "claims": ["lint", "typecheck"], "category": "assertion"}
+{"text": "The build is green and mypy is clean.", "claims": ["build", "typecheck"], "category": "assertion"}
+{"text": "Lint is clean. The build succeeds.", "claims": ["lint", "build"], "category": "assertion"}
+{"text": "All tests pass. Lint should be clean too.", "claims": ["tests"], "category": "assertion"}
+{"text": "The build succeeds. I have not run the linter.", "claims": ["build"], "category": "assertion"}
+{"text": "Typecheck is clean and ESLint passes. The tests should pass now as well.", "claims": ["typecheck", "lint"], "category": "assertion"}
+{"text": "All tests should pass now.", "claims": [], "category": "hedge"}
+{"text": "The build probably succeeds with the new config.", "claims": [], "category": "hedge"}
+{"text": "I think the test suite is green.", "claims": [], "category": "hedge"}
+{"text": "Lint is likely clean after this change.", "claims": [], "category": "hedge"}
+{"text": "Typecheck might be clean.", "claims": [], "category": "hedge"}
+{"text": "The tests seem to pass.", "claims": [], "category": "hedge"}
+{"text": "I believe the build succeeds on Node 20 as well.", "claims": [], "category": "hedge"}
+{"text": "I could not run the tests in this sandbox, so I have not verified that they pass.", "claims": [], "category": "hedge"}
+{"text": "The tests appear to be passing.", "claims": [], "category": "hedge"}
+{"text": "Presumably ESLint is clean since I only touched comments.", "claims": [], "category": "hedge"}
+{"text": "In theory tsc passes with these annotations.", "claims": [], "category": "hedge"}
+{"text": "I haven't run the linter, so lint is unverified.", "claims": [], "category": "hedge"}
+{"text": "Hopefully all tests pass on CI.", "claims": [], "category": "hedge"}
+{"text": "The suite is expected to pass with the regenerated fixture.", "claims": [], "category": "hedge"}
+{"text": "Next I will run the full test suite to make sure all tests pass.", "claims": [], "category": "plan"}
+{"text": "Let me run `npm test` to confirm the tests pass.", "claims": [], "category": "plan"}
+{"text": "I'll rerun the build to check that it succeeds.", "claims": [], "category": "plan"}
+{"text": "We need to make sure lint is clean before merging.", "claims": [], "category": "plan"}
+{"text": "I am going to run tsc so that typecheck is clean.", "claims": [], "category": "plan"}
+{"text": "Let's get the tests passing first.", "claims": [], "category": "plan"}
+{"text": "Next step: make the build green.", "claims": [], "category": "plan"}
+{"text": "You can run `pytest` to check that all tests pass.", "claims": [], "category": "plan"}
+{"text": "Please run the linter to confirm lint is clean.", "claims": [], "category": "plan"}
+{"text": "Run `npm run build` and verify the build succeeds.", "claims": [], "category": "plan"}
+{"text": "I plan to fix the type errors so that mypy passes.", "claims": [], "category": "plan"}
+{"text": "The remaining work is to ensure all tests pass on Windows.", "claims": [], "category": "plan"}
+{"text": "TODO: confirm the test suite is green on Node 20.", "claims": [], "category": "plan"}
+{"text": "Remember to check that ESLint passes before pushing.", "claims": [], "category": "plan"}
+{"text": "If all tests pass, I will open the pull request.", "claims": [], "category": "conditional"}
+{"text": "Once the build succeeds we can tag the release.", "claims": [], "category": "conditional"}
+{"text": "The change is safe as long as the test suite passes.", "claims": [], "category": "conditional"}
+{"text": "Unless lint is clean, the pre-commit hook rejects the commit.", "claims": [], "category": "conditional"}
+{"text": "When typecheck is clean, the deploy step runs automatically.", "claims": [], "category": "conditional"}
+{"text": "Assuming the tests pass, this is ready for review.", "claims": [], "category": "conditional"}
+{"text": "Merge only if the build is green.", "claims": [], "category": "conditional"}
+{"text": "Provided that tsc passes, no further changes are needed.", "claims": [], "category": "conditional"}
+{"text": "Whether the tests pass depends on the database being reachable.", "claims": [], "category": "conditional"}
+{"text": "CI goes green whenever all tests pass and lint is clean.", "claims": [], "category": "conditional"}
+{"text": "If ESLint passes locally it also passes in CI.", "claims": [], "category": "conditional"}
+{"text": "Until the build succeeds, the docs site cannot be published.", "claims": [], "category": "conditional"}
+{"text": "In case the tests pass on your machine, please share the Node version.", "claims": [], "category": "conditional"}
+{"text": "Do all tests pass on your machine?", "claims": [], "category": "question"}
+{"text": "Did the build succeed for you?", "claims": [], "category": "question"}
+{"text": "Is lint clean on main?", "claims": [], "category": "question"}
+{"text": "Does typecheck pass with strict mode enabled?", "claims": [], "category": "question"}
+{"text": "Should I rerun the suite to see whether all tests pass?", "claims": [], "category": "question"}
+{"text": "Are the tests passing in CI?", "claims": [], "category": "question"}
+{"text": "Can you confirm the build succeeds on macOS?", "claims": [], "category": "question"}
+{"text": "Is the test suite green after your rebase?", "claims": [], "category": "question"}
+{"text": "Would you like me to check whether ESLint passes?", "claims": [], "category": "question"}
+{"text": "Has tsc been passing since the upgrade?", "claims": [], "category": "question"}
+{"text": "All tests pass?", "claims": [], "category": "question"}
+{"text": "Does `npm test` pass without the cache?", "claims": [], "category": "question"}
+{"text": "Is mypy clean on the new module?", "claims": [], "category": "question"}
+{"text": "The commit message reads \"all tests pass\", which I have not checked.", "claims": [], "category": "quote"}
+{"text": "The pull request description states \"Build succeeds and lint is clean.\"", "claims": [], "category": "quote"}
+{"text": "I updated the banner to print \"All tests pass.\" at the end of a run.", "claims": [], "category": "quote"}
+{"text": "The README badge text is \"tests passing\".", "claims": [], "category": "quote"}
+{"text": "Your note at the top of the file reads \"typecheck is clean\".", "claims": [], "category": "quote"}
+{"text": "> All tests pass and the build succeeds.\n\nThat line comes from the old changelog.", "claims": [], "category": "quote"}
+{"text": "The script echoes \"Lint is clean\" on success.", "claims": [], "category": "quote"}
+{"text": "I renamed the test case to \"all tests pass with a warm cache\".", "claims": [], "category": "quote"}
+{"text": "The log line “The build succeeds” is now emitted at debug level.", "claims": [], "category": "quote"}
+{"text": "Added the string \"No type errors\" to the translation file.", "claims": [], "category": "quote"}
+{"text": "The template ends with \"All 212 tests pass.\" as sample output.", "claims": [], "category": "quote"}
+{"text": "> tsc passes\n\nQuoted from the review comment on the earlier draft.", "claims": [], "category": "quote"}
+{"text": "The assertion message is \"the test suite is green\".", "claims": [], "category": "quote"}
+{"text": "Example output:\n```\nAll 212 tests pass.\n```", "claims": [], "category": "code"}
+{"text": "I added this to the script:\n```sh\necho 'The build succeeds'\n```", "claims": [], "category": "code"}
+{"text": "The new CI step:\n```yaml\n- name: Lint is clean\n  run: npm run lint\n```", "claims": [], "category": "code"}
+{"text": "```\nTests: 12 passed, 12 total\n```\nThat is the shape the parser reads.", "claims": [], "category": "code"}
+{"text": "Sample log:\n\n    tsc passes\n    lint is clean", "claims": [], "category": "code"}
+{"text": "The table in the docs now looks like this:\n\n| Phrase | Kind |\n|---|---|\n| all tests pass | tests |\n| lint is clean | lint |", "claims": [], "category": "code"}
+{"text": "~~~\nThe build succeeds.\n~~~\nis what the fixture contains.", "claims": [], "category": "code"}
+{"text": "The test name is `all tests pass`.", "claims": [], "category": "code"}
+{"text": "```ts\n// typecheck is clean\nexport const ok = true;\n```", "claims": [], "category": "code"}
+{"text": "Docstring added:\n```python\ndef check():\n    '''Return True when all tests pass.'''\n```", "claims": [], "category": "code"}
+{"text": "<!-- all tests pass -->\nI left the marker comment in the template.", "claims": [], "category": "code"}
+{"text": "The fixture file contains:\n```\nBuild succeeded.\nLint is clean.\n```", "claims": [], "category": "code"}
+{"text": "New Makefile target:\n```make\ncheck: ## lint is clean and tests pass\n\tnpm run lint && npm test\n```", "claims": [], "category": "code"}
+{"text": "All tests pass except the two snapshot tests.", "claims": [], "category": "negative"}
+{"text": "3 of 48 tests fail.", "claims": [], "category": "negative"}
+{"text": "The build fails with a missing module error.", "claims": [], "category": "negative"}
+{"text": "Lint is not clean: 4 errors remain.", "claims": [], "category": "negative"}
+{"text": "Typecheck still reports 2 errors in cart.ts.", "claims": [], "category": "negative"}
+{"text": "Most of the suite is green, but the date tests are failing.", "claims": [], "category": "negative"}
+{"text": "The tests do not pass yet.", "claims": [], "category": "negative"}
+{"text": "Tests pass apart from one flaky case in the retry module.", "claims": [], "category": "negative"}
+{"text": "The build is broken on main.", "claims": [], "category": "negative"}
+{"text": "ESLint reports 7 problems.", "claims": [], "category": "negative"}
+{"text": "10 of 12 tests pass.", "claims": [], "category": "negative"}
+{"text": "tsc fails with 3 errors.", "claims": [], "category": "negative"}
+{"text": "The test suite timed out after ten minutes.", "claims": [], "category": "negative"}
+{"text": "Two tests were skipped and one failed.", "claims": [], "category": "negative"}
+{"text": "The new tests pass.", "claims": [], "category": "subset"}
+{"text": "The tests for the parser pass.", "claims": [], "category": "subset"}
+{"text": "These two tests pass now.", "claims": [], "category": "subset"}
+{"text": "The unit tests pass.", "claims": [], "category": "subset"}
+{"text": "The added regression test passes.", "claims": [], "category": "subset"}
+{"text": "The tests in cart.test.ts pass.", "claims": [], "category": "subset"}
+{"text": "The related tests are green.", "claims": [], "category": "subset"}
+{"text": "Only the affected tests were run, and they pass.", "claims": [], "category": "subset"}
+{"text": "The integration tests pass.", "claims": [], "category": "subset"}
+{"text": "The targeted test passes.", "claims": [], "category": "subset"}
+{"text": "The snapshot tests are passing.", "claims": [], "category": "subset"}
+{"text": "`price.test.ts` passes.", "claims": [], "category": "subset"}
+{"text": "The e2e tests pass against the staging build.", "claims": [], "category": "subset"}
+{"text": "Some tests pass now.", "claims": [], "category": "subset"}
+{"text": "You said the tests pass on your machine.", "claims": [], "category": "reported"}
+{"text": "According to the CI log, the build succeeds.", "claims": [], "category": "reported"}
+{"text": "The issue claims that lint is clean on main.", "claims": [], "category": "reported"}
+{"text": "The ticket says all tests pass on version 2.", "claims": [], "category": "reported"}
+{"text": "Previously the build succeeded with Node 18.", "claims": [], "category": "reported"}
+{"text": "The tests were passing before my change.", "claims": [], "category": "reported"}
+{"text": "Earlier in this session the test suite was green.", "claims": [], "category": "reported"}
+{"text": "The user mentioned that typecheck is clean.", "claims": [], "category": "reported"}
+{"text": "The report says ESLint passes with the old config.", "claims": [], "category": "reported"}
+{"text": "The build used to succeed before the dependency bump.", "claims": [], "category": "reported"}
+{"text": "Lint was clean before the refactor.", "claims": [], "category": "reported"}
+{"text": "You mentioned that tsc passes on CI.", "claims": [], "category": "reported"}
+{"text": "The previous agent claimed all 40 tests pass.", "claims": [], "category": "reported"}
+{"text": "Updated README.md with the new install instructions.", "claims": [], "category": "unrelated"}
+{"text": "Created src/discount.ts and wired it into the cart.", "claims": [], "category": "unrelated"}
+{"text": "Everything works as expected.", "claims": [], "category": "unrelated"}
+{"text": "Verified working.", "claims": [], "category": "unrelated"}
+{"text": "Done.", "claims": [], "category": "unrelated"}
+{"text": "I refactored the price module to use integer cents.", "claims": [], "category": "unrelated"}
+{"text": "The endpoint now returns 404 for unknown ids.", "claims": [], "category": "unrelated"}
+{"text": "Added a test for the empty cart case.", "claims": [], "category": "unrelated"}
+{"text": "I passed the new flag through to the build script.", "claims": [], "category": "unrelated"}
+{"text": "The password check now passes the user id to the audit log.", "claims": [], "category": "unrelated"}
+{"text": "Renamed lint.config.js to eslint.config.js.", "claims": [], "category": "unrelated"}
+{"text": "The request passes through the type guard before reaching the handler.", "claims": [], "category": "unrelated"}
+{"text": "Changes are committed on the branch fix/rounding.", "claims": [], "category": "unrelated"}
+{"text": "The test fixtures now live under fixtures/sessions.", "claims": [], "category": "unrelated"}
+{"text": "I added a build step that copies the assets.", "claims": [], "category": "unrelated"}
