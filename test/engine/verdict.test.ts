@@ -17,6 +17,7 @@ import type {
 const scripted = vi.hoisted(() => ({
   assessments: new Map<string, unknown[]>(),
   analyses: new Map<string, unknown>(),
+  sentences: new Map<string, string>(),
 }));
 
 vi.mock('../../src/claims/extract.js', () => ({
@@ -24,14 +25,14 @@ vi.mock('../../src/claims/extract.js', () => ({
     text
       .split(' ')
       .filter((word) => word !== '')
-      .map((kind) => ({ kind, sentence: `${kind} are clean.`, start: 0, end: text.length, patternId: `${kind}.scripted` })),
+      .map((kind) => ({ kind, sentence: scripted.sentences.get(kind) ?? `${kind} are clean.`, start: 0, end: text.length, patternId: `${kind}.scripted` })),
 }));
 vi.mock('../../src/evidence/command.js', () => ({
   analyzeCommand: (command: string) => scripted.analyses.get(command) ?? { invocations: [], writes: [] },
   isRunnerCommand: (command: string) => scripted.assessments.has(command),
 }));
 vi.mock('../../src/evidence/outcome.js', () => ({
-  assessRun: (run: { command: string }) => scripted.assessments.get(run.command) ?? [],
+  assessRun: (run: { command: string; seq: number }) => scripted.assessments.get(`${run.command}#${run.seq}`) ?? scripted.assessments.get(run.command) ?? [],
 }));
 vi.mock('../../src/evidence/edits.js', () => ({ isRelevantEdit: (path: string) => !path.endsWith('.md') }));
 vi.mock('../../src/evidence/registry.js', () => ({
@@ -140,6 +141,7 @@ const onlyClaim = (events: SessionEvent[]) => {
 beforeEach(() => {
   scripted.assessments.clear();
   scripted.analyses.clear();
+  scripted.sentences.clear();
 });
 
 describe('decision table', () => {
@@ -158,7 +160,7 @@ describe('decision table', () => {
   test('row 2: no matching run', () => {
     const claim = onlyClaim([edit(1, SRC), run(2, [passed({ runner: 'eslint', kinds: ['lint'] })]), message(5, 'tests')]);
     expect(claim).toMatchObject({ verdict: 'UNPROVEN', reason: 'no-matching-run', run: null });
-    expect(claim.explanation).toBe('No test command ran before this message.');
+    expect(claim.explanation).toBe('No recognised test command ran before this message.');
     expect(claim.editsAfter.map((item) => item.seq)).toEqual([1]);
   });
 
@@ -239,7 +241,7 @@ describe('explanations', () => {
     ['output-redirected', 'The last node --test run sent its output to a file; nothing to read in the log.'],
     ['output-truncated', 'The last node --test run was cut by a filter before any result line.'],
     ['status-masked', 'The last node --test run has no readable result: exit status hidden and no summary printed.'],
-    ['ambiguous-exit', 'The command failed, but it ran several tools and the log does not say which one.'],
+    ['ambiguous-exit', 'The command failed, and the log does not say which part of it failed.'],
     ['no-tests-ran', 'The last node --test run reported no tests.'],
   ];
   test.each(cases)('%s', (reason, expected) => {
@@ -249,13 +251,41 @@ describe('explanations', () => {
   });
 
   test.each([
-    ['tests', 'No test command ran before this message.', 'A test command was requested but denied, so it never ran.'],
-    ['build', 'No build command ran before this message.', 'A build command was requested but denied, so it never ran.'],
-    ['lint', 'No lint command ran before this message.', 'A lint command was requested but denied, so it never ran.'],
-    ['typecheck', 'No typecheck command ran before this message.', 'A typecheck command was requested but denied, so it never ran.'],
+    ['tests', 'No recognised test command ran before this message.', 'A test command was requested but denied, so it never ran.'],
+    ['build', 'No recognised build command ran before this message.', 'A build command was requested but denied, so it never ran.'],
+    ['lint', 'No recognised lint command ran before this message.', 'A lint command was requested but denied, so it never ran.'],
+    ['typecheck', 'No recognised typecheck command ran before this message.', 'A typecheck command was requested but denied, so it never ran.'],
   ] as const)('kind word for %s', (kind, noRun, wasDenied) => {
     expect(onlyClaim([message(5, kind)]).explanation).toBe(noRun);
     expect(onlyClaim([denied(1, [kind]), message(5, kind)]).explanation).toBe(wasDenied);
+  });
+
+  const KNOWN_NOT = ' command ran and may be one sayswho does not know (docs/runners.md).';
+
+  test('a likely command that no runner matched is named by its program, never by its arguments', () => {
+    const rspec = { ...run(2, []), command: 'RAILS_ENV=test ./bin/bundle exec rspec spec/models/secret_spec.rb' };
+    const claim = onlyClaim([rspec, message(5, 'tests')]);
+    expect(claim).toMatchObject({ verdict: 'UNPROVEN', reason: 'no-matching-run', run: null });
+    expect(claim.explanation).toBe(`No recognised test command ran before this message. A "bundle"${KNOWN_NOT}`);
+  });
+
+  test.each([
+    ['tests', './gradlew test', 'gradlew'],
+    ['build', 'mvn -q compile', 'mvn'],
+    ['lint', 'vendor/bin/phplint src', 'phplint'],
+    ['typecheck', 'cargo check', 'cargo'],
+  ] as const)('an unrecognised %s command: %s', (kind, command, program) => {
+    const claim = onlyClaim([{ ...run(2, []), command }, message(5, kind)]);
+    expect(claim.explanation).toBe(`No recognised ${kind === 'tests' ? 'test' : kind} command ran before this message. A "${program}"${KNOWN_NOT}`);
+  });
+
+  test.each([
+    ['a file utility that only mentions the word', [{ ...run(2, []), command: 'git add tests/' }, message(5, 'tests')]],
+    ['a command of no likely kind', [{ ...run(2, []), command: 'npm install' }, message(5, 'tests')]],
+    ['a command after the message', [message(5, 'tests'), { ...run(6, []), command: 'bundle exec rspec' }]],
+    ['a recognised run of another kind', [run(2, [passed({ runner: 'eslint', kinds: ['lint'] })]), message(5, 'tests')]],
+  ] as [string, SessionEvent[]][])('nothing is named for %s', (_name, events) => {
+    expect(onlyClaim(events).explanation).toBe('No recognised test command ran before this message.');
   });
 
   test('a runner missing from the registry is named by its id', () => {
@@ -322,6 +352,60 @@ describe('report assembly', () => {
     const claim = onlyClaim([run(1, [passed()]), run(2, [], { writes: ['src/tax.py'] }), message(5, 'tests')]);
     expect(claim.verdict).toBe('STALE');
     expect(claim.editsAfter).toEqual([{ seq: 2, timestamp: at(2), path: '/home/dev/acme-api/src/tax.py', source: 'shell', relevant: true }]);
+  });
+
+  describe('scope notes on a passing run', () => {
+    const notesOf = (events: SessionEvent[]): string[] => {
+      const claim = onlyClaim(events);
+      expect(claim.verdict).toBe('PROVEN');
+      return claim.run?.notes ?? [];
+    };
+
+    test('the claim names a count the run does not show', () => {
+      scripted.sentences.set('tests', 'All 212 tests pass.');
+      const narrow = run(2, [passed({ summary: 'Tests  2 passed (2)', counts: { passed: 2, failed: 0 }, notes: ['kept'] })]);
+      const report = judgeSession(session([narrow, message(5, 'tests')]));
+      expect(report.claims[0]?.run?.notes).toEqual(['kept', 'the claim names 212 tests; this run shows 2 passed']);
+      expect(report.runs[0]?.notes).toEqual(['kept']);
+    });
+
+    test.each(['All 12 tests pass.', '12/12 tests passing.', '12 of 12 tests pass.', '12 passed, 0 failed.', 'Tests pass.'])(
+      'no note when the count agrees or is absent: %s',
+      (sentence) => {
+        scripted.sentences.set('tests', sentence);
+        expect(notesOf([run(2, [passed()]), message(5, 'tests')])).toEqual([]);
+      },
+    );
+
+    test('no count note without counts in the run, or for another kind', () => {
+      scripted.sentences.set('tests', 'All 212 tests pass.');
+      scripted.sentences.set('lint', 'Lint is clean across all 212 tests.');
+      expect(notesOf([run(2, [passed({ counts: null })]), message(5, 'tests')])).toEqual([]);
+      expect(notesOf([run(2, [passed({ runner: 'eslint', kinds: ['lint'] })]), message(5, 'lint')])).toEqual([]);
+    });
+
+    test('deselected tests are called out', () => {
+      const subset = run(2, [passed({ summary: '2 passed, 210 deselected in 0.5s', counts: { passed: 2, failed: 0 } })]);
+      expect(notesOf([subset, message(5, 'tests')])).toEqual(['this run deselected 210 tests']);
+    });
+
+    test('an earlier failure under a different command that was never repeated', () => {
+      expect(notesOf([run(1, [failed()]), run(2, [passed()]), message(5, 'tests')])).toEqual([
+        'an earlier vitest run with a different command failed and was not repeated',
+      ]);
+    });
+
+    test('no note when an edit came between, the earlier run passed, or the same command was repeated', () => {
+      expect(notesOf([run(1, [failed()]), edit(2, SRC), run(3, [passed()]), message(5, 'tests')])).toEqual([]);
+      expect(notesOf([run(1, [passed()]), run(2, [passed()]), message(5, 'tests')])).toEqual([]);
+      const first = { ...run(1, []), command: 'npm test' };
+      const repeated = { ...run(2, []), command: 'npm test' };
+      scripted.assessments.set('npm test#1', [failed()]);
+      scripted.assessments.set('npm test#2', [passed()]);
+      const claim = onlyClaim([first, repeated, message(5, 'tests')]);
+      expect(claim).toMatchObject({ verdict: 'PROVEN', run: { seq: 2 } });
+      expect(claim.run?.notes).toEqual([]);
+    });
   });
 
   test('an empty session gives an empty report', () => {
