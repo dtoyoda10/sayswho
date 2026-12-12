@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join as join3, resolve as resolve4 } from "node:path";
 
 // src/adapters/discover.ts
@@ -23,6 +23,13 @@ var SayswhoError = class extends Error {
   }
 };
 
+// src/adapters/read-error.ts
+function cannotRead(path, error, hint) {
+  const raw = error instanceof Error ? error.message : String(error);
+  const reason = raw.replace(/^[A-Z][A-Z0-9_]*: /, "").replace(/, [a-z]+(?: '.*')?$/, "");
+  return new SayswhoError("input", `cannot read ${path}: ${reason}`, hint);
+}
+
 // src/adapters/discover.ts
 var CWD_PROBE_LINES = 200;
 function encodeProjectFolder(cwd) {
@@ -39,12 +46,18 @@ async function isDirectory(path) {
     return false;
   }
 }
-async function sessionFilesIn(projectsDir, projectFolder) {
+var PERMISSION_HINT = "Check the directory permissions, or pass --claude-dir.";
+function isMissing(error) {
+  const code2 = error.code;
+  return code2 === "ENOENT" || code2 === "ENOTDIR";
+}
+async function sessionFilesIn(projectsDir, projectFolder, strict) {
   const folder = join(projectsDir, projectFolder);
   let names;
   try {
     names = await readdir(folder);
-  } catch {
+  } catch (error) {
+    if (strict && !isMissing(error)) throw cannotRead(folder, error, PERMISSION_HINT);
     return [];
   }
   const files = [];
@@ -116,10 +129,12 @@ async function discoverSessions(query) {
   const recentEnough = (file) => sinceMs === null || file.mtimeMs >= sinceMs;
   const found = [];
   if (projectDir === null) {
-    const entries = await readdir(projectsDir, { withFileTypes: true });
+    const entries = await readdir(projectsDir, { withFileTypes: true }).catch((error) => {
+      throw cannotRead(projectsDir, error, PERMISSION_HINT);
+    });
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      found.push(...(await sessionFilesIn(projectsDir, entry.name)).filter(recentEnough));
+      found.push(...(await sessionFilesIn(projectsDir, entry.name, false)).filter(recentEnough));
     }
   } else {
     const targets = /* @__PURE__ */ new Set([projectDir]);
@@ -127,7 +142,7 @@ async function discoverSessions(query) {
     if (real !== null) targets.add(real);
     const folders = new Set([...targets].map(encodeProjectFolder));
     for (const folder of folders) {
-      for (const file of (await sessionFilesIn(projectsDir, folder)).filter(recentEnough)) {
+      for (const file of (await sessionFilesIn(projectsDir, folder, true)).filter(recentEnough)) {
         const cwd = await firstCwd(file.path);
         if (cwd === null || targets.has(cwd)) found.push(file);
       }
@@ -230,15 +245,6 @@ function demoSessionPaths() {
 import { createReadStream as createReadStream2 } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
-
-// src/adapters/read-error.ts
-function cannotRead(path, error, hint) {
-  const raw = error instanceof Error ? error.message : String(error);
-  const reason = raw.replace(/^[A-Z][A-Z0-9_]*: /, "").replace(/, [a-z]+(?: '.*')?$/, "");
-  return new SayswhoError("input", `cannot read ${path}: ${reason}`, hint);
-}
-
-// src/adapters/claude-code.ts
 var TYPE_FIRST = /^\{"type":"([a-z-]+)"/;
 var READ_TYPES = /* @__PURE__ */ new Set(["user", "assistant", "attachment", "system", "ai-title"]);
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -373,6 +379,7 @@ var SessionBuilder = class {
     const block = Array.isArray(message.content) ? message.content[0] : void 0;
     if (!isObject(block)) return;
     if (block.type === "text" && typeof block.text === "string") {
+      if (rec.isSidechain === true) return;
       if (open.stopReason !== null && open.stopReason !== "end_turn") return;
       const index = typeof rec.apiBlockIndex === "number" ? rec.apiBlockIndex : arrival;
       open.blocks.push({ index, text: block.text });
@@ -568,7 +575,7 @@ async function readGenericSession(path) {
     return value;
   };
   const cwd = optionalString("cwd");
-  const title = optionalString("title");
+  const title2 = optionalString("title");
   if (!Array.isArray(document.events)) {
     throw invalid(`"events" must be an array, found ${describe(document.events)}`);
   }
@@ -657,7 +664,7 @@ async function readGenericSession(path) {
       path: resolve2(path),
       harness: "generic",
       cwd,
-      title,
+      title: title2,
       versions: [],
       startedAt,
       endedAt,
@@ -1051,7 +1058,38 @@ var PACKAGE_MANAGER_BUILTINS = /* @__PURE__ */ new Set([
   "up"
 ]);
 var PACKAGE_MANAGER_VALUE_OPTIONS = /* @__PURE__ */ new Set(["--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "-w", "--workspace"]);
-var TSC_NON_CHECKS = /* @__PURE__ */ new Set(["--version", "-v", "--init", "--help", "-h", "--showConfig"]);
+var NON_CHECKS = /* @__PURE__ */ new Set(["--version", "-V", "--help", "-h"]);
+var TSC_NON_CHECKS = /* @__PURE__ */ new Set(["-v", "--init", "--showConfig"]);
+var PYTEST_NON_CHECKS = /* @__PURE__ */ new Set(["--collect-only", "--co", "--fixtures", "--markers", "--setup-plan"]);
+var JEST_NON_CHECKS = /* @__PURE__ */ new Set(["--listTests", "--showConfig"]);
+var ESLINT_NON_CHECKS = /* @__PURE__ */ new Set(["-v", "--print-config", "--init", "--env-info"]);
+var RUFF_NON_CHECKS = /* @__PURE__ */ new Set(["--show-settings", "--show-files"]);
+var NODE_VALUE_OPTIONS = /* @__PURE__ */ new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-name-pattern",
+  "--test-skip-pattern",
+  "--test-concurrency",
+  "--test-shard",
+  "--test-timeout"
+]);
+function isNodeTestRun(args) {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word === "--test") return true;
+    if (NODE_VALUE_OPTIONS.has(word)) i++;
+    else if (!word.startsWith("-")) return false;
+  }
+  return false;
+}
 function fixed(runner) {
   return { runner, kinds: [...runnerKinds(runner)], kindsFromOutput: false };
 }
@@ -1091,30 +1129,33 @@ function matchRunner(words) {
   const [program, ...args] = words;
   if (program === void 0) return null;
   const sub = args[0] === void 0 || !args[0].startsWith("+") ? args[0] : args[1];
+  const has = (options) => args.some((arg) => options.has(arg));
+  if (has(NON_CHECKS)) return null;
   switch (program) {
     case "vitest":
-      return sub === "bench" || sub === "init" ? null : fixed("vitest");
+      return sub === "bench" || sub === "init" || sub === "list" ? null : fixed("vitest");
     case "jest":
-      return fixed("jest");
+      return has(JEST_NON_CHECKS) ? null : fixed("jest");
     case "node":
-      return args.includes("--test") ? fixed("node-test") : null;
+      return isNodeTestRun(args) ? fixed("node-test") : null;
     case "pytest":
     case "py.test":
-      return fixed("pytest");
+      return has(PYTEST_NON_CHECKS) ? null : fixed("pytest");
     case "unittest":
       return fixed("unittest");
     case "go":
-      if (sub === "test") return fixed("go-test");
+      if (sub === "test") return args.some((arg) => arg === "-c" || /^--?list(=|$)/.test(arg)) ? null : fixed("go-test");
       if (sub === "vet") return fixed("go-lint");
       return sub === "build" ? fixed("go-build") : null;
     case "golangci-lint":
       return sub === "run" ? fixed("go-lint") : null;
     case "cargo":
-      if (sub === "test" || sub === "nextest") return fixed("cargo-test");
+      if (sub === "nextest" && !args.includes("run")) return null;
+      if (sub === "test" || sub === "nextest") return args.includes("--no-run") ? null : fixed("cargo-test");
       return sub === "build" || sub === "check" ? fixed("cargo-build") : null;
     case "tsc":
     case "vue-tsc": {
-      if (args.some((arg) => TSC_NON_CHECKS.has(arg))) return null;
+      if (has(TSC_NON_CHECKS)) return null;
       const kinds = args.includes("--noEmit") ? ["typecheck"] : ["typecheck", "build"];
       return { runner: "tsc", kinds, kindsFromOutput: false };
     }
@@ -1124,8 +1165,9 @@ function matchRunner(words) {
     case "basedpyright":
       return fixed("pyright");
     case "eslint":
-      return fixed("eslint");
+      return has(ESLINT_NON_CHECKS) ? null : fixed("eslint");
     case "ruff":
+      if (has(RUFF_NON_CHECKS)) return null;
       return sub === "check" || sub === "." || sub === "format" && args.includes("--check") ? fixed("ruff") : null;
     case "biome":
       return sub === "check" || sub === "lint" || sub === "ci" ? fixed("biome") : null;
@@ -1174,10 +1216,22 @@ var FILTER_PROGRAMS = /* @__PURE__ */ new Map([
 function isFile(redirect) {
   return redirect.stdout && !redirect.target.startsWith("&");
 }
+function lineCount(args) {
+  let limit = 10;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    const value = /^-(\d+)$/.exec(word)?.[1] ?? /^(?:-n|--lines=)(\d+)$/.exec(word)?.[1];
+    if (value !== void 0) limit = Number(value);
+    else if ((word === "-n" || word === "--lines") && /^\d+$/.test(args[i + 1] ?? "")) limit = Number(args[++i]);
+    else return null;
+  }
+  return limit;
+}
 function shapeOf(parsed, index, pipefail) {
   const { commands, groups } = parsed;
   const masks = /* @__PURE__ */ new Set();
   const filters = [];
+  let lineLimit = Infinity;
   let outputRedirected = (commands[index]?.redirects ?? []).some(isFile);
   const follow = (op, next, limit) => {
     let after = op;
@@ -1186,7 +1240,11 @@ function shapeOf(parsed, index, pipefail) {
       if (!pipefail) masks.add("pipe");
       let last2 = commands[at];
       while (last2 !== void 0) {
-        filters.push(FILTER_PROGRAMS.get(baseName(normalise(last2.words)[0] ?? "")) ?? "other");
+        const [program = "", ...args] = normalise(last2.words);
+        const filter = FILTER_PROGRAMS.get(baseName(program)) ?? "other";
+        filters.push(filter);
+        const limit2 = filter === "tail" || filter === "head" ? lineCount(args) : null;
+        lineLimit = limit2 === null || lineLimit === null ? null : Math.min(lineLimit, limit2);
         at++;
         if (last2.op !== "|") break;
         last2 = commands[at];
@@ -1219,7 +1277,7 @@ function shapeOf(parsed, index, pipefail) {
     if (group.redirects.some(isFile)) outputRedirected = true;
     follow(group.op, group.end + 1, commands.length - 1);
   }
-  return { masks: [...masks], filters, outputRedirected };
+  return { masks: [...masks], filters, outputRedirected, lineLimit: filters.length > 0 ? lineLimit : null };
 }
 function isInPlaceOption(program, word) {
   if (program === "sed") return /^-[A-Za-z]*i/.test(word) || word.startsWith("--in-place");
@@ -1227,7 +1285,7 @@ function isInPlaceOption(program, word) {
 }
 function inPlaceTargets(program, args) {
   if (!args.some((word) => isInPlaceOption(program, word))) return [];
-  const operands = [];
+  const operands2 = [];
   let scriptGiven = false;
   for (let i = 0; i < args.length; i++) {
     const word = args[i];
@@ -1238,10 +1296,77 @@ function inPlaceTargets(program, args) {
     } else if (word.startsWith("--expression=")) {
       scriptGiven = true;
     } else if (word !== "" && !word.startsWith("-")) {
-      operands.push(word);
+      operands2.push(word);
     }
   }
-  return scriptGiven ? operands : operands.slice(1);
+  return scriptGiven ? operands2 : operands2.slice(1);
+}
+var WORKING_TREE = ".";
+var GIT_VALUE_OPTIONS = /* @__PURE__ */ new Set(["-C", "-c", "--git-dir", "--work-tree"]);
+var GIT_TREE_COMMANDS = /* @__PURE__ */ new Set(["merge", "rebase", "cherry-pick", "revert", "pull", "mv"]);
+var GIT_STASH_READ_ONLY = /* @__PURE__ */ new Set(["list", "show", "drop", "clear", "create", "store"]);
+var GIT_APPLY_READ_ONLY = /* @__PURE__ */ new Set(["--check", "--stat", "--numstat", "--summary", "--cached"]);
+var GIT_NEW_BRANCH = /* @__PURE__ */ new Set(["-b", "-B", "-c", "-C", "--create", "--orphan"]);
+var GENERATED_NAMES = /* @__PURE__ */ new Set(["node_modules", "dist", "build", "out", "coverage", "target", "__pycache__", ".cache"]);
+var PACKAGE_CHANGES = /* @__PURE__ */ new Set(["install", "i", "add", "remove", "rm", "uninstall"]);
+function operands(args) {
+  return args.filter((word) => word !== "" && !word.startsWith("-"));
+}
+function gitWrites(args) {
+  let at = 0;
+  while (at < args.length && args[at].startsWith("-")) at += GIT_VALUE_OPTIONS.has(args[at]) ? 2 : 1;
+  const sub = args[at] ?? "";
+  const rest = args.slice(at + 1);
+  const has = (options) => rest.some((word) => options.has(word));
+  switch (sub) {
+    case "stash":
+      return GIT_STASH_READ_ONLY.has(rest[0] ?? "") ? [] : [WORKING_TREE];
+    case "apply":
+      return has(GIT_APPLY_READ_ONLY) ? [] : [WORKING_TREE];
+    case "reset":
+      return rest.includes("--hard") ? [WORKING_TREE] : [];
+    case "clean":
+      return rest.includes("--dry-run") || rest.some((word) => /^-[a-zA-Z]*n/.test(word)) ? [] : [WORKING_TREE];
+    case "rm":
+      return rest.includes("--cached") ? [] : operands(rest);
+    case "restore":
+      return rest.some((word) => word === "--staged" || word === "-S") && !rest.some((word) => word === "--worktree" || word === "-W") ? [] : [WORKING_TREE];
+    case "checkout":
+    case "switch":
+      return has(GIT_NEW_BRANCH) ? [] : [WORKING_TREE];
+    default:
+      return GIT_TREE_COMMANDS.has(sub) ? [WORKING_TREE] : [];
+  }
+}
+function treeWrites(program, args) {
+  const named = operands(args);
+  const namedOrTree = named.length > 0 ? named : [WORKING_TREE];
+  switch (program) {
+    case "git":
+      return gitWrites(args);
+    case "mv":
+      return named;
+    case "rm":
+      return named.filter((path) => !GENERATED_NAMES.has(baseName(path.replace(/\/+$/, ""))));
+    case "cp":
+      return named.slice(-1);
+    case "prettier":
+      return args.includes("--write") || args.includes("-w") ? namedOrTree : [];
+    case "eslint":
+      return args.includes("--fix") ? namedOrTree : [];
+    case "ruff":
+      if (args[0] === "format") return args.includes("--check") || args.includes("--diff") ? [] : [WORKING_TREE];
+      return args.includes("--fix") || args.includes("--unsafe-fixes") ? [WORKING_TREE] : [];
+    case "npm":
+    case "pnpm":
+    case "yarn":
+    case "bun": {
+      const at = skipManagerOptions([...args], 0);
+      return PACKAGE_CHANGES.has(args[at] ?? "") && operands(args.slice(at + 1)).length > 0 ? ["package.json"] : [];
+    }
+    default:
+      return [];
+  }
 }
 function writesOf(command) {
   const words = normalise(command.words);
@@ -1250,6 +1375,7 @@ function writesOf(command) {
   const paths = [];
   if (program === "sed" || program === "perl") paths.push(...inPlaceTargets(program, args));
   if (program === "tee") paths.push(...args.filter((word) => !word.startsWith("-") && !word.startsWith(">(")));
+  paths.push(...treeWrites(program, args));
   return paths;
 }
 function redirectTargets(redirects) {
@@ -1305,7 +1431,8 @@ var HEDGE = phrases(
   "expected to",
   "not sure",
   "unsure",
-  String.raw`(?:haven't|have not|didn't|did not|couldn't|could not|can't|cannot|unable to) (?:run|verify|test|check|confirm)`,
+  String.raw`(?:haven't|have not|hasn't|has not|didn't|did not|couldn't|could not|can't|cannot|can not|unable to|never|not) ` + String.raw`(?:(?:actually|yet|been able to) )?(?:re-?)?(?:run|ran|verify|verified|test|tested|check|checked|confirm|confirmed|say|tell|know)`,
+  String.raw`nothing (?:proves|shows|confirms|guarantees|indicates|suggests)`,
   "not yet",
   "without running",
   "untested",
@@ -1325,7 +1452,13 @@ var PLAN = phrases(
   "needs? to",
   "needs",
   "plan to",
-  "want to",
+  // A goal or a requirement, not a result: "I want all tests to pass", "All tests must pass before we ship".
+  String.raw`wants?`,
+  "must",
+  String.raw`(?:have|has) to`,
+  String.raw`goals?`,
+  "criteria",
+  String.raw`requirements?`,
   "about to",
   "once",
   "after that",
@@ -1366,6 +1499,22 @@ var NEGATIVE = phrases(
   "breaks",
   "errors?",
   "not pass(?:es|ed|ing)?",
+  // The quantifier is denied or weakened before the noun: "Not all tests pass", "Almost all tests pass".
+  "not (?:all|every|everything|true)",
+  "false that",
+  "almost",
+  "nearly",
+  "hardly",
+  "barely",
+  "mostly",
+  "partly",
+  "partially",
+  "(?:half|most|some|part|majority) of",
+  String.raw`with the exception`,
+  String.raw`exceptions?`,
+  "save for",
+  "excluding",
+  "barring",
   "red",
   "flaky",
   "skipped",
@@ -1398,7 +1547,10 @@ var REPORTED = phrases(
   "says",
   "previously",
   "earlier",
-  "before (?:my|the) change",
+  String.raw`before (?:my|the|this|that) \w+`,
+  "yesterday",
+  "previous",
+  String.raw`last (?:night|week|time)`,
   "used to",
   "(?:was|were) (?:passing|green|clean)"
 );
@@ -1445,6 +1597,7 @@ var FENCE = /^\s*(`{3,}|~{3,})/;
 var LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/;
 var INDENTED = /^(?: {4,}|\t)/;
 var QUOTE_OR_TABLE_LINE = /^\s*[>|]/;
+var UNCHECKED_TASK = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[ \]\s/;
 var HTML_COMMENT = /<!--[\s\S]*?(?:-->|$)/g;
 var DOUBLE_QUOTED = /"[^"\n]*"|“[^”\n]*”/g;
 var CHECK_MARKS = /[✅✔✓☑🎉]️?/gu;
@@ -1475,6 +1628,9 @@ function blankBlockLines(text, chars) {
       blank(chars, offset, end);
     } else if (QUOTE_OR_TABLE_LINE.test(line)) {
       blank(chars, offset, end);
+    } else if (UNCHECKED_TASK.test(line)) {
+      blank(chars, offset, end);
+      inList = true;
     } else if (LIST_ITEM.test(line)) {
       inList = true;
     } else if (INDENTED.test(line)) {
@@ -1530,8 +1686,8 @@ var SINGLE_KIND_PATTERNS = [
       const sameCount = sentence.search(/\b(\d+)\s*(?:\/|of|out of)\s*\1\b.{0,25}?\bpass(?:ed|ing|es)?\b/i);
       if (sameCount >= 0) return sameCount;
       if (ZERO_FAILURES.test(sentence)) {
-        const counted = sentence.search(COUNT_PASSED);
-        if (counted >= 0) return counted;
+        const counted2 = sentence.search(COUNT_PASSED);
+        if (counted2 >= 0) return counted2;
       }
       return sentence.search(/^\d+ tests? (?:pass|passed|passing|are passing)\b/i);
     }
@@ -1731,10 +1887,16 @@ var IRRELEVANT_EXTENSIONS = /* @__PURE__ */ new Set([
 var IRRELEVANT_BASE_NAMES = /* @__PURE__ */ new Set(["license", "changelog", "readme", "notice", "authors", ".gitignore"]);
 var IRRELEVANT_PREFIXES = ["/tmp/", "/var/tmp/", "/private/tmp/", "/dev/"];
 var IRRELEVANT_SEGMENTS = /* @__PURE__ */ new Set([".claude", ".git", "node_modules", "docs", "doc"]);
-function isRelevantEdit(path) {
-  const normalised = String(path).replace(/\\/g, "/");
-  if (IRRELEVANT_PREFIXES.some((prefix) => normalised.startsWith(prefix))) return false;
-  const segments = normalised.split("/").filter((segment) => segment !== "");
+function normalise2(path) {
+  return String(path).replace(/\\/g, "/");
+}
+function isRelevantEdit(path, cwd = null) {
+  const normalised = normalise2(path);
+  const root = cwd === null ? "" : normalise2(cwd).replace(/\/+$/, "");
+  const inside = root !== "" && (normalised === root || normalised.startsWith(`${root}/`));
+  const local = inside ? normalised.slice(root.length + 1) : normalised;
+  if (!inside && IRRELEVANT_PREFIXES.some((prefix) => normalised.startsWith(prefix))) return false;
+  const segments = local.split("/").filter((segment) => segment !== "");
   if (segments.some((segment) => IRRELEVANT_SEGMENTS.has(segment))) return false;
   const base = (segments[segments.length - 1] ?? "").toLowerCase();
   if (IRRELEVANT_BASE_NAMES.has(base)) return false;
@@ -1763,6 +1925,14 @@ function last(lines, pattern) {
   }
   return null;
 }
+function all(lines, pattern) {
+  const found = [];
+  for (const line of lines) {
+    const match = pattern.exec(line);
+    if (match) found.push(match);
+  }
+  return found;
+}
 function first(lines, pattern) {
   for (const line of lines) {
     const match = pattern.exec(line);
@@ -1778,73 +1948,113 @@ function tests(summary, passed, failed) {
   const status = failed > 0 ? "failed" : passed > 0 ? "passed" : "empty";
   return { status, basis: "summary", summary, counts: { passed, failed } };
 }
+function combine(blocks) {
+  const shown = blocks.findLast((block) => block.failed > 0) ?? blocks.findLast((block) => block.passed > 0) ?? blocks.at(-1);
+  if (shown === void 0) return null;
+  const passed = blocks.reduce((sum, block) => sum + block.passed, 0);
+  const failed = blocks.reduce((sum, block) => sum + block.failed, 0);
+  return tests(clean(shown.line), passed, failed);
+}
+function counted(match) {
+  return { line: match[0], passed: count(match[0], "passed"), failed: count(match[0], "failed") };
+}
+function verdictLine(lines, pattern, isFailure) {
+  const found = all(lines, pattern);
+  const failure = found.findLast(isFailure);
+  const shown = failure ?? found.at(-1);
+  return shown === void 0 ? null : plain(failure ? "failed" : "passed", shown[0]);
+}
 function plain(status, summary, basis = "summary") {
   return { status, basis, summary: clean(summary), counts: null };
 }
 function wasCut(filters) {
   return filters.some((filter) => filter === "tail" || filter === "head" || filter === "grep");
 }
+var VITEST_TESTS = /^\s*Tests\s{2,}(?:\S.*)?\(\d+\)$/;
+var VITEST_FILES = /^\s*Test Files\s{2,}(?:\S.*)?\(\d+\)$/;
 var vitest = (lines) => {
-  const testsLine = last(lines, /^\s*Tests\s{2,}(.*)\((\d+)\)$/);
-  const filesLine = last(lines, /^\s*Test Files\s{2,}(.*)\((\d+)\)$/);
-  const errorsLine = last(lines, /^\s*Errors\s{2,}\d+ errors?/);
-  const passed = testsLine ? count(testsLine[0], "passed") : 0;
-  const failed = testsLine ? count(testsLine[0], "failed") : 0;
-  if (testsLine && failed > 0) return tests(clean(testsLine[0]), passed, failed);
-  const broken = filesLine && count(filesLine[0], "failed") > 0 ? filesLine : errorsLine;
+  const blocks = all(lines, VITEST_TESTS).map(counted);
+  const result = combine(blocks);
+  if (result?.status === "failed") return result;
+  const broken = all(lines, VITEST_FILES).findLast((line) => count(line[0], "failed") > 0) ?? last(lines, /^\s*Errors\s{2,}\d+ errors?/);
   if (broken) {
-    return { status: "failed", basis: "summary", summary: clean((testsLine ?? broken)[0]), counts: testsLine ? { passed, failed } : null };
+    return { status: "failed", basis: "summary", summary: clean(blocks.at(-1)?.line ?? broken[0]), counts: result?.counts ?? null };
   }
-  if (testsLine) return tests(clean(testsLine[0]), passed, failed);
+  if (result) return result;
   const none = last(lines, /^\s*No test files found\b.*/);
   return none ? tests(clean(none[0]), 0, 0) : null;
 };
+var JEST_TESTS = /^Tests:\s+(?:\S.*)?\b\d+ total$/;
+var JEST_SUITES = /^Test Suites:\s+(?:\S.*)?\b\d+ total$/;
 var jest = (lines) => {
-  const line = last(lines, /^Tests:\s+(.*)\b(\d+) total$/);
-  if (line) return tests(clean(line[0]), count(line[0], "passed"), count(line[0], "failed"));
+  const result = combine(all(lines, JEST_TESTS).map(counted));
+  if (result?.status === "failed") return result;
+  const broken = all(lines, JEST_SUITES).findLast((line) => count(line[0], "failed") > 0);
+  if (broken) return { status: "failed", basis: "summary", summary: clean(broken[0]), counts: result?.counts ?? null };
+  if (result) return result;
   const none = last(lines, /^No tests found\b.*/);
   return none ? tests(clean(none[0]), 0, 0) : null;
 };
 var nodeTest = (lines) => {
-  const pass = last(lines, /^(?:ℹ|#) pass (\d+)$/);
-  const fail2 = last(lines, /^(?:ℹ|#) fail (\d+)$/);
-  const cancelled = last(lines, /^(?:ℹ|#) cancelled (\d+)$/);
-  const failed = Number(fail2?.[1] ?? 0) + Number(cancelled?.[1] ?? 0);
-  const parts = [pass && `pass ${pass[1]}`, fail2 && `fail ${fail2[1]}`, failed > Number(fail2?.[1] ?? 0) && `cancelled ${cancelled?.[1]}`];
+  const total = (word) => {
+    const found = all(lines, new RegExp(`^(?:\u2139|#) ${word} (\\d+)$`));
+    return { seen: found.length > 0, sum: found.reduce((sum, match) => sum + Number(match[1]), 0) };
+  };
+  const pass = total("pass");
+  const fail2 = total("fail");
+  const cancelled = total("cancelled");
+  const failed = fail2.sum + cancelled.sum;
+  const parts = [
+    pass.seen && `pass ${pass.sum}`,
+    fail2.seen && `fail ${fail2.sum}`,
+    cancelled.sum > 0 && `cancelled ${cancelled.sum}`
+  ];
   const summary = parts.filter((part) => typeof part === "string").join(", ");
-  if (failed > 0) return { status: "failed", basis: "summary", summary, counts: { passed: pass ? Number(pass[1]) : null, failed } };
-  return pass && fail2 ? tests(summary, Number(pass[1]), 0) : null;
+  if (failed > 0) return { status: "failed", basis: "summary", summary, counts: { passed: pass.seen ? pass.sum : null, failed } };
+  return pass.seen && fail2.seen ? tests(summary, pass.sum, 0) : null;
 };
+function unruled(line) {
+  const isPadding = (ch) => ch === "=" || ch === " " || ch === "	";
+  let start = 0;
+  let end = line.length;
+  while (start < end && isPadding(line[start])) start++;
+  while (end > start && isPadding(line[end - 1])) end--;
+  return line.slice(start, end);
+}
 var pytest = (lines) => {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const match = /^=*\s*(.+?) in [\d.]+s( \([\d:]+\))?\s*=*$/.exec(lines[i]);
-    if (!match) continue;
-    const body = match[1];
-    const parts = body.split(", ");
-    const counted = parts.every((part) => /^\d+ [a-z]+$/.test(part));
-    if (!counted && body !== "no tests ran") continue;
-    const failed = count(body, "failed") + count(body, "errors?");
-    return tests(clean(lines[i]), count(body, "passed"), failed);
-  }
-  return null;
+  const blocks = lines.flatMap((line) => {
+    const body = /^(\S.*?) in [\d.]+s(?: \([\d:]+\))?$/.exec(unruled(line))?.[1];
+    if (body === void 0) return [];
+    const isCounted = body.split(", ").every((part) => /^\d+ [a-z]+$/.test(part));
+    if (!isCounted && body !== "no tests ran") return [];
+    return [{ line, passed: count(body, "passed"), failed: count(body, "failed") + count(body, "errors?") }];
+  });
+  return combine(blocks);
 };
 var unittest = (lines) => {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ran = /^Ran (\d+) tests? in [\d.]+s$/.exec(lines[i]);
-    if (!ran) continue;
-    const verdict = lines.slice(i + 1).find((line) => line.trim() !== "") ?? "";
+  const blocks = [];
+  let lastIsReadable = false;
+  lines.forEach((text, i) => {
+    const ran = /^Ran (\d+) tests? in [\d.]+s$/.exec(text);
+    if (!ran) return;
+    const verdict = lines.slice(i + 1).find((line2) => line2.trim() !== "") ?? "";
     const total = Number(ran[1]);
-    const summary = `${ran[0]}, ${verdict.trim()}`;
+    const line = `${ran[0]}, ${verdict.trim()}`;
+    lastIsReadable = true;
     if (/^FAILED \(/.test(verdict)) {
-      const counted = [...verdict.matchAll(/(?:failures|errors)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-      const failed = Math.max(counted, 1);
-      return tests(summary, Math.max(0, total - failed), failed);
+      const named = [...verdict.matchAll(/(?:failures|errors)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+      const failed = Math.max(named, 1);
+      blocks.push({ line, passed: Math.max(0, total - failed), failed });
+    } else if (/^OK\b/.test(verdict)) {
+      blocks.push({ line, passed: total, failed: 0 });
+    } else if (/^NO TESTS RAN\b/.test(verdict)) {
+      blocks.push({ line, passed: 0, failed: 0 });
+    } else {
+      lastIsReadable = false;
     }
-    if (/^OK\b/.test(verdict)) return tests(summary, total, 0);
-    if (/^NO TESTS RAN\b/.test(verdict)) return tests(summary, 0, 0);
-    return null;
-  }
-  return null;
+  });
+  const result = combine(blocks);
+  return result?.status === "failed" || lastIsReadable ? result : null;
 };
 var goTest = (lines, { filters }) => {
   const failure = last(lines, /^FAIL\s+\S+.*$/) ?? last(lines, /^--- FAIL:.*$/) ?? last(lines, /^FAIL$/);
@@ -1876,11 +2086,12 @@ var cargoTest = (lines, { filters }) => {
   return wasCut(filters) ? null : tests(clean(lastResult.line), passed, 0);
 };
 var bunTest = (lines) => {
-  const pass = last(lines, /^\s*(\d+) pass$/);
-  const fail2 = last(lines, /^\s*(\d+) fail$/);
-  if (!fail2 || !pass && fail2[1] === "0") return null;
-  const passed = Number(pass?.[1] ?? 0);
-  return tests(pass ? `${passed} pass, ${fail2[1]} fail` : `${fail2[1]} fail`, passed, Number(fail2[1]));
+  const passes = all(lines, /^\s*(\d+) pass$/);
+  const fails = all(lines, /^\s*(\d+) fail$/);
+  const passed = passes.reduce((sum, match) => sum + Number(match[1]), 0);
+  const failed = fails.reduce((sum, match) => sum + Number(match[1]), 0);
+  if (fails.length === 0 || passes.length === 0 && failed === 0) return null;
+  return tests(passes.length > 0 ? `${passed} pass, ${failed} fail` : `${failed} fail`, passed, failed);
 };
 var tsc = (lines) => {
   const error = first(lines, /error TS\d+: .*$/);
@@ -1888,22 +2099,18 @@ var tsc = (lines) => {
   const found = last(lines, /^Found \d+ errors?.*$/);
   return plain("failed", (found ?? error)[0], "failure-marker");
 };
-var mypy = (lines) => {
-  const line = last(lines, /^(Success: no issues found in \d+ source files?|Found \d+ errors? in \d+ files? \(checked \d+ source files?\))$/);
-  return line ? plain(line[0].startsWith("Success") ? "passed" : "failed", line[0]) : null;
-};
-var pyright = (lines) => {
-  const line = last(lines, /^(\d+) errors?, \d+ warnings?, \d+ informations? ?$/);
-  return line ? plain(line[1] === "0" ? "passed" : "failed", line[0]) : null;
-};
-var eslint = (lines) => {
-  const line = last(lines, /^✖ (\d+) problems? \((\d+) errors?, (\d+) warnings?\)$/);
-  return line ? plain(line[2] === "0" ? "passed" : "failed", line[0]) : null;
-};
-var ruff = (lines) => {
-  const line = last(lines, /^(All checks passed!$|Found \d+ errors?\.?)/);
-  return line ? plain(line[0].startsWith("All") ? "passed" : "failed", line[0]) : null;
-};
+var mypy = (lines) => verdictLine(
+  lines,
+  /^(Success: no issues found in \d+ source files?|Found \d+ errors? in \d+ files? \(checked \d+ source files?\))$/,
+  (line) => !line[0].startsWith("Success")
+);
+var pyright = (lines) => verdictLine(lines, /^(\d+) errors?, \d+ warnings?, \d+ informations? ?$/, (line) => line[1] !== "0");
+var eslint = (lines) => verdictLine(lines, /^✖ \d+ problems? \((\d+) errors?, \d+ warnings?\)$/, (line) => line[1] !== "0");
+var ruff = (lines) => verdictLine(
+  lines,
+  /^(?:All checks passed!|Found \d+ errors?(?: \(\d+ fixed, (\d+) remaining\))?\.?)$/,
+  (line) => line[0].startsWith("Found") && line[1] !== "0"
+);
 var biome = (lines) => {
   const found = last(lines, /^Found \d+ errors?\.$/);
   if (found) return plain("failed", found[0]);
@@ -1985,7 +2192,9 @@ function decideWithoutSummary(run3, invocation, lines, invocationCount) {
   if (invocation.masks.length > 0) {
     const text = lines.join("\n").trim();
     const hasOutput = text !== "" && text !== "(Bash completed with no output)";
-    const cut = invocation.filters.some((filter) => filter !== "other");
+    const printed = lines.at(-1) === "" ? lines.length - 1 : lines.length;
+    const whole = invocation.lineLimit !== null && printed < invocation.lineLimit;
+    const cut = !whole && invocation.filters.some((filter) => filter !== "other");
     return { status: "unknown", reason: hasOutput && cut ? "output-truncated" : "status-masked" };
   }
   if (!run3.exitStatusRecorded || run3.benignNonZero) return { status: "unknown", reason: "status-masked" };
@@ -1993,6 +2202,9 @@ function decideWithoutSummary(run3, invocation, lines, invocationCount) {
   if (run3.exitCode === null || run3.exitCode >= 126) return { status: "unknown", reason: "run-did-not-complete" };
   if (invocationCount > 1) return { status: "unknown", reason: "ambiguous-exit" };
   return { status: "failed", basis: "exit-code", summary: `exit code ${run3.exitCode}` };
+}
+function exitedNonZero(run3) {
+  return run3.isError && run3.exitStatusRecorded && !run3.benignNonZero && run3.exitCode !== null && run3.exitCode < 126;
 }
 function assessRun(run3) {
   const { invocations } = analyzeCommand(run3.command);
@@ -2002,8 +2214,11 @@ function assessRun(run3) {
     `harness flag hiddenRunFailure=${run3.harnessFailureFlag} (undocumented; inferred to mean a failure the exit status hid)`
   ] : [];
   const assessments = [];
-  for (const invocation of invocations) {
-    for (const { kinds, result } of readOutput(invocation, lines)) {
+  const read = invocations.map((invocation) => ({ invocation, readings: readOutput(invocation, lines) }));
+  const failureRead = read.some(({ readings }) => readings.some(({ result }) => result?.status === "failed"));
+  for (const { invocation, readings } of read) {
+    const failedAnyway = !failureRead && (invocation.masks.length === 0 && exitedNonZero(run3) || isWrapper(invocation) && genericFailure(lines) !== null);
+    for (const { kinds, result } of readings) {
       const shared = {
         runner: invocation.runner,
         kinds: [...kinds],
@@ -2023,6 +2238,8 @@ function assessRun(run3) {
         assessments.push(unknown("run-in-background"));
       } else if (result?.status === "empty") {
         assessments.push({ ...unknown("no-tests-ran", result.summary), counts: result.counts });
+      } else if (result?.status === "passed" && failedAnyway) {
+        assessments.push({ ...unknown("ambiguous-exit", result.summary), counts: result.counts });
       } else if (result) {
         const { status, basis, summary, counts: counts2 } = result;
         assessments.push({ ...shared, status, basis, summary, counts: counts2, unknownReason: null });
@@ -2042,7 +2259,29 @@ var KIND_WORD = { tests: "test", build: "build", lint: "lint", typecheck: "typec
 function runnerLabel(run3) {
   return RUNNERS.find((spec) => spec.id === run3.runner)?.label ?? run3.runner;
 }
-function explain(reason, kind, run3) {
+var LIKELY_COMMAND = {
+  tests: /test|spec|\bphpunit\b|\btox\b/i,
+  build: /build|compile/i,
+  lint: /lint/i,
+  typecheck: /typecheck|type-check|\bcheck\b/i
+};
+var NEVER_A_RUNNER = /* @__PURE__ */ new Set(
+  ["cat", "cd", "cp", "diff", "echo", "find", "git", "grep", "head", "ls", "mkdir", "mv", "rg", "rm", "sed", "tail", "touch", "wc"]
+);
+function programOf(command) {
+  const word = command.trim().split(/\s+/).find((token) => !/^\w+=/.test(token));
+  const name = word?.split("/").at(-1) ?? "";
+  return /^[\w.+-]+$/.test(name) ? name : null;
+}
+function unrecognisedProgram(kind, unmatched, seq) {
+  for (const run3 of unmatched.toReversed()) {
+    if (run3.seq >= seq || !LIKELY_COMMAND[kind].test(run3.command)) continue;
+    const program = programOf(run3.command);
+    if (program !== null && !NEVER_A_RUNNER.has(program)) return program;
+  }
+  return null;
+}
+function explain(reason, kind, run3, unrecognised) {
   const label = run3 === null ? KIND_WORD[kind] : runnerLabel(run3);
   switch (reason) {
     case "passing-run-after-last-edit":
@@ -2052,7 +2291,7 @@ function explain(reason, kind, run3) {
     case "last-run-failed":
       return `The last ${label} run before this message failed.`;
     case "no-matching-run":
-      return `No ${KIND_WORD[kind]} command ran before this message.`;
+      return unrecognised === null ? `No recognised ${KIND_WORD[kind]} command ran before this message.` : `No recognised ${KIND_WORD[kind]} command ran before this message. A "${unrecognised}" command ran and may be one sayswho does not know (docs/runners.md).`;
     case "run-denied":
       return `A ${KIND_WORD[kind]} command was requested but denied, so it never ran.`;
     case "run-in-background":
@@ -2066,7 +2305,7 @@ function explain(reason, kind, run3) {
     case "status-masked":
       return `The last ${label} run has no readable result: exit status hidden and no summary printed.`;
     case "ambiguous-exit":
-      return "The command failed, but it ran several tools and the log does not say which one.";
+      return "The command failed, and the log does not say which part of it failed.";
     case "no-tests-ran":
       return `The last ${label} run reported no tests.`;
   }
@@ -2083,7 +2322,7 @@ function collectEdits(session) {
     const key = `${edit2.seq}\0${edit2.path}`;
     if (seen.has(key)) return;
     seen.add(key);
-    edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path) });
+    edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path, session.meta.cwd) });
   };
   for (const event of session.events) {
     if (event.kind === "edit") add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
@@ -2097,10 +2336,30 @@ function collectEdits(session) {
   }
   return edits.sort((a, b) => a.seq - b.seq);
 }
+function claimedCount(sentence) {
+  const match = /\b(\d+)\s*(?:tests?|specs?|pass(?:ed|ing|es)?)\b/i.exec(sentence);
+  return match === null ? null : Number(match[1]);
+}
+function scopeNotes(kind, sentence, run3, matching, relevantEdits) {
+  const notes = [];
+  if (kind === "tests") {
+    const claimed = claimedCount(sentence);
+    if (claimed !== null && run3.counts !== null && run3.counts.passed !== claimed) {
+      notes.push(`the claim names ${claimed} tests; this run shows ${run3.counts.passed} passed`);
+    }
+    const deselected = /\b(\d+) deselected\b/.exec(run3.summary ?? "");
+    if (deselected !== null) notes.push(`this run deselected ${deselected[1]} tests`);
+  }
+  const previous = matching.findLast((earlier) => earlier.seq < run3.seq && earlier.status !== "unknown");
+  if (previous?.status === "failed" && previous.command !== run3.command && !relevantEdits.some((edit2) => edit2.seq > previous.seq && edit2.seq < run3.seq)) {
+    notes.push(`an earlier ${runnerLabel(previous)} run with a different command failed and was not repeated`);
+  }
+  return notes;
+}
 function unknownReason(run3) {
   return run3.unknownReason ?? "status-masked";
 }
-function decide(kind, message, runs, edits, denied) {
+function decide(kind, sentence, message, runs, edits, denied) {
   const matching = runs.filter((run3) => run3.seq < message.seq && run3.kinds.includes(kind));
   const relevantEdits = edits.filter((edit2) => edit2.relevant && edit2.seq < message.seq);
   const after = (run3) => relevantEdits.filter((edit2) => edit2.seq > run3.seq);
@@ -2117,7 +2376,11 @@ function decide(kind, message, runs, edits, denied) {
   }
   if (conclusive?.status === "passed") {
     const later = after(conclusive);
-    if (later.length === 0) return { verdict: "PROVEN", reason: "passing-run-after-last-edit", run: conclusive, editsAfter: [] };
+    if (later.length === 0) {
+      const notes = scopeNotes(kind, sentence, conclusive, matching, relevantEdits);
+      const run3 = notes.length === 0 ? conclusive : { ...conclusive, notes: [...conclusive.notes, ...notes] };
+      return { verdict: "PROVEN", reason: "passing-run-after-last-edit", run: run3, editsAfter: [] };
+    }
     const lastEditSeq = later[later.length - 1]?.seq ?? conclusive.seq;
     if (last2.status === "unknown" && last2.seq > lastEditSeq) {
       return { verdict: "UNPROVEN", reason: unknownReason(last2), run: last2, editsAfter: [] };
@@ -2138,12 +2401,15 @@ function judgeSession(session) {
     else if (event.kind === "prompt") prompts.push({ seq: event.seq, timestamp: event.timestamp });
   }
   const runs = collectRuns(runEvents);
+  const matchedSeqs = new Set(runs.map((run3) => run3.seq));
+  const unmatched = runEvents.filter((run3) => !matchedSeqs.has(run3.seq));
   const edits = collectEdits(session);
   const totals = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
   const claims = [];
   for (const message of messages) {
     extractClaims(message.text).forEach((match, index) => {
-      const decision = decide(match.kind, message, runs, edits, denied);
+      const decision = decide(match.kind, match.sentence, message, runs, edits, denied);
+      const unrecognised = decision.reason === "no-matching-run" ? unrecognisedProgram(match.kind, unmatched, message.seq) : null;
       totals[decision.verdict] += 1;
       claims.push({
         id: `${session.meta.id}:${message.seq}:${index}`,
@@ -2154,7 +2420,7 @@ function judgeSession(session) {
         timestamp: message.timestamp,
         verdict: decision.verdict,
         reason: decision.reason,
-        explanation: explain(decision.reason, match.kind, decision.run),
+        explanation: explain(decision.reason, match.kind, decision.run, unrecognised),
         run: decision.run,
         editsAfter: decision.editsAfter
       });
@@ -2305,14 +2571,14 @@ var VERDICT_PHRASES = {
   UNPROVEN: "had no readable passing run"
 };
 var REASON_PHRASES = {
-  "no-matching-run": "no matching command ran before the claim",
+  "no-matching-run": "no recognised command ran before the claim",
   "run-denied": "the command was requested but denied, so it never ran",
   "run-in-background": "the run went to the background; its result is not in the log",
   "run-did-not-complete": "the run did not complete",
   "output-redirected": "output went to a file; nothing to read in the log",
   "output-truncated": "output cut by a filter (tail, head, grep) before any result line",
   "status-masked": "exit status hidden (pipe, ||, ;) and no summary in the output",
-  "ambiguous-exit": "the command failed, but it ran several tools and the log does not say which one",
+  "ambiguous-exit": "the command failed and the log does not say which part of it failed",
   "no-tests-ran": "the run reported no tests"
 };
 var MASK_WORDS = {
@@ -2368,8 +2634,67 @@ function documentTotals(document) {
   }
   return totals;
 }
-function sessionTitle(title, redacted) {
-  return title ?? (redacted ? "(title removed)" : "(untitled)");
+var LINE_BREAKS = /\s*[\n\r\u2028\u2029]\s*/g;
+var CONTROLS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+function printable(text) {
+  return text.replace(LINE_BREAKS, " ").replace(/\t/g, " ").replace(CONTROLS, (character) => {
+    const code2 = character.charCodeAt(0);
+    if (code2 < 32) return String.fromCharCode(9216 + code2);
+    return code2 === 127 ? "\u2421" : "\uFFFD";
+  });
+}
+function printableValue(value) {
+  if (typeof value === "string") return printable(value);
+  if (Array.isArray(value)) return value.map(printableValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, printableValue(item)]));
+  }
+  return value;
+}
+function printableDocument(document) {
+  return printableValue(document);
+}
+var ZERO_WIDTH = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+var WIDE = /^[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]$/u;
+function characterWidth(character) {
+  if (ZERO_WIDTH.test(character)) return 0;
+  return WIDE.test(character) ? 2 : 1;
+}
+function displayWidth(text) {
+  let width = 0;
+  for (const character of text) width += characterWidth(character);
+  return width;
+}
+function fitWidth(text, columns) {
+  let width = 0;
+  let prefix = "";
+  for (const character of text) {
+    width += characterWidth(character);
+    if (width > columns) break;
+    prefix += character;
+  }
+  return prefix;
+}
+function padToWidth(text, columns) {
+  return text + " ".repeat(Math.max(0, columns - displayWidth(text)));
+}
+function clip(text, max) {
+  const characters = Array.from(text);
+  return characters.length <= max ? text : `${characters.slice(0, Math.max(0, max - 1)).join("")}\u2026`;
+}
+function briefCommand(command, max) {
+  const characters = Array.from(command.trim());
+  if (characters.length <= max) return characters.join("");
+  const marker = (hidden) => ` \u2026 (+${hidden} chars) \u2026 `;
+  const keep = Math.max(8, max - marker(characters.length).length);
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  const start = characters.slice(0, head).join("").trimEnd();
+  const end = characters.slice(characters.length - tail).join("").trimStart();
+  return `${start}${marker(characters.length - head - tail)}${end}`;
+}
+function sessionTitle(title2, redacted) {
+  return title2 ?? (redacted ? "(title removed)" : "(untitled)");
 }
 function harnessLabel(session) {
   if (session.harness === "generic") return "generic transcript";
@@ -2469,7 +2794,7 @@ table.narrow{width:auto}
 svg{display:block}svg text{font:11px system-ui,sans-serif;fill:var(--muted)}
 .track{stroke:var(--line);stroke-width:1}.turn{stroke:var(--muted);stroke-width:1;stroke-dasharray:3 3}
 .claim.v-PROVEN{fill:var(--proven)}.claim.v-STALE{fill:var(--stale)}.claim.v-CONTRADICTED{fill:var(--contradicted)}.claim.v-UNPROVEN{fill:var(--unproven)}
-svg text.letter{fill:var(--bg);font-weight:700;text-anchor:middle}
+svg text.letter{fill:var(--bg);font-weight:700;text-anchor:middle}svg text.count{font-size:10px;text-anchor:middle}
 .run.passed{fill:var(--proven)}.run.failed{fill:none;stroke:var(--contradicted);stroke-width:2.5;stroke-linecap:round}
 .run.unknown{fill:var(--panel);stroke:var(--unproven);stroke-width:2}
 .edit{stroke:var(--fg);stroke-width:1.5}.edit.relevant{fill:var(--fg)}.edit.other{fill:var(--panel)}
@@ -2484,54 +2809,120 @@ function verdictWord(verdict) {
   return `<span class="verdict v-${verdict}">${verdict}</span>`;
 }
 var GUTTER = 58;
-var STEP = 26;
+var MAX_STEP = 26;
+var MIN_STEP = 12;
+var WIDE_SLOT = 26;
+var MAX_WIDTH = 1040;
 var TRACK_Y = { claims: 30, runs: 64, edits: 98 };
-var HEIGHT = 120;
+var HEIGHT = 124;
+var TITLE_LIMIT = 300;
+var COMMAND_LIMIT = 200;
+var LEDGER_COMMAND_LIMIT = 400;
 var MARK_ORDER = { prompt: 0, run: 1, edit: 2, claim: 3 };
-function runMark(run3, x) {
-  const y = TRACK_Y.runs;
-  const result = resultText(run3);
-  const title = `${clock(run3.timestamp)} run ${run3.status}: ${run3.command}${result === null ? "" : ` (${result})`}`;
-  const shape = run3.status === "failed" ? `<path class="run failed" d="M${x - 5} ${y - 5}L${x + 5} ${y + 5}M${x - 5} ${y + 5}L${x + 5} ${y - 5}"/>` : `<circle class="run ${run3.status === "passed" ? "passed" : "unknown"}" cx="${x}" cy="${y}" r="6"/>`;
-  return `<g><title>${esc(title)}</title>${shape}</g>`;
+function eventCount(mark) {
+  if (mark.type === "run") return mark.runs.length;
+  return mark.type === "edit" ? mark.edits.length : 1;
 }
-function editMark(edit2, cwd, x) {
-  const counted = edit2.relevant ? "" : ", docs or scratch path: not counted as a later edit";
-  const title = `${clock(edit2.timestamp)} edit ${relativePath(edit2.path, cwd)} (${edit2.source}${counted})`;
-  const shape = `<rect class="edit ${edit2.relevant ? "relevant" : "other"}" x="${x - 5}" y="${TRACK_Y.edits - 5}" width="10" height="10"/>`;
-  return `<g><title>${esc(title)}</title>${shape}</g>`;
+function collapse2(marks) {
+  const collapsed = [];
+  for (const mark of marks) {
+    const last2 = collapsed[collapsed.length - 1];
+    if (mark.type === "edit" && last2?.type === "edit" && last2.edits[0]?.relevant === mark.edits[0]?.relevant) {
+      last2.edits.push(...mark.edits);
+    } else if (mark.type === "run" && last2?.type === "run" && last2.runs[0]?.command === mark.runs[0]?.command && last2.runs[0]?.status === mark.runs[0]?.status) {
+      last2.runs.push(...mark.runs);
+    } else {
+      collapsed.push(mark);
+    }
+  }
+  return collapsed;
+}
+function slot(mark, step) {
+  return mark.type === "claim" || eventCount(mark) > 1 ? Math.max(step, WIDE_SLOT) : step;
+}
+function fit(events) {
+  const budget = MAX_WIDTH - GUTTER - 12;
+  const needed = (list, step) => list.reduce((sum, mark) => sum + slot(mark, step), 0);
+  if (needed(events, MAX_STEP) <= budget) return { shown: events, step: MAX_STEP };
+  const marks = collapse2(events);
+  for (let step = MAX_STEP; step > MIN_STEP; step -= 2) {
+    if (needed(marks, step) <= budget) return { shown: marks, step };
+  }
+  let first2 = 0;
+  let used = needed(marks, MIN_STEP);
+  while (used > budget && first2 < marks.length - 1) {
+    used -= slot(marks[first2], MIN_STEP);
+    first2++;
+  }
+  return { shown: marks.slice(first2), step: MIN_STEP };
+}
+function title(text) {
+  return `<title>${esc(clip(text, TITLE_LIMIT))}</title>`;
+}
+function countLabel(count2, x, y) {
+  return count2 > 1 ? `<text class="count" x="${x}" y="${y + 19}">${count2}</text>` : "";
+}
+function clockSpan(first2, last2) {
+  const from = clock(first2);
+  const to = clock(last2);
+  return from === to ? from : `${from} to ${to}`;
+}
+function runMark(runs, x) {
+  const y = TRACK_Y.runs;
+  const first2 = runs[0];
+  const last2 = runs[runs.length - 1];
+  const result = resultText(last2);
+  const what = runs.length === 1 ? `run ${last2.status}` : `${runs.length} runs, each ${last2.status}`;
+  const text = `${clockSpan(first2.timestamp, last2.timestamp)} ${what}: ${briefCommand(last2.command, COMMAND_LIMIT)}` + (result === null ? "" : ` (${result})`);
+  const shape = last2.status === "failed" ? `<path class="run failed" d="M${x - 5} ${y - 5}L${x + 5} ${y + 5}M${x - 5} ${y + 5}L${x + 5} ${y - 5}"/>` : `<circle class="run ${last2.status === "passed" ? "passed" : "unknown"}" cx="${x}" cy="${y}" r="6"/>`;
+  return `<g>${title(text)}${shape}${countLabel(runs.length, x, y)}</g>`;
+}
+function editMark(edits, cwd, x) {
+  const first2 = edits[0];
+  const last2 = edits[edits.length - 1];
+  const counted2 = first2.relevant ? "" : ", docs or scratch path: not counted as a later edit";
+  const paths = [...new Set(edits.map((edit2) => relativePath(edit2.path, cwd)))];
+  const names = paths.length > 3 ? `${paths.slice(0, 3).join(", ")}, +${paths.length - 3} more` : paths.join(", ");
+  const what = edits.length === 1 ? `edit ${names} (${first2.source}${counted2})` : `${plural(edits.length, "edit")}: ${names}${counted2}`;
+  const shape = `<rect class="edit ${first2.relevant ? "relevant" : "other"}" x="${x - 5}" y="${TRACK_Y.edits - 5}" width="10" height="10"/>`;
+  return `<g>${title(`${clockSpan(first2.timestamp, last2.timestamp)} ${what}`)}${shape}${countLabel(edits.length, x, TRACK_Y.edits)}</g>`;
 }
 function claimMark(claim2, x) {
   const y = TRACK_Y.claims;
-  const title = `${clock(claim2.timestamp)} ${claim2.verdict} ${claim2.kind}: "${claim2.sentence}" ${claim2.explanation}`;
-  return `<g><title>${esc(title)}</title><rect class="claim v-${claim2.verdict}" x="${x - 9}" y="${y - 9}" width="18" height="18" rx="4"/><text class="letter" x="${x}" y="${y + 4}">${claim2.verdict.charAt(0)}</text></g>`;
+  const text = `${clock(claim2.timestamp)} ${claim2.verdict} ${claim2.kind}: "${claim2.sentence}" ${claim2.explanation}`;
+  return `<g>${title(text)}<rect class="claim v-${claim2.verdict}" x="${x - 9}" y="${y - 9}" width="18" height="18" rx="4"/><text class="letter" x="${x}" y="${y + 4}">${claim2.verdict.charAt(0)}</text></g>`;
 }
 function timeline(report2) {
-  const marks = [
+  const events = [
     ...report2.prompts.map((prompt) => ({ type: "prompt", seq: prompt.seq, timestamp: prompt.timestamp })),
-    ...report2.runs.map((run3) => ({ type: "run", seq: run3.seq, run: run3 })),
-    ...report2.edits.map((edit2) => ({ type: "edit", seq: edit2.seq, edit: edit2 })),
+    ...report2.runs.map((run3) => ({ type: "run", seq: run3.seq, runs: [run3] })),
+    ...report2.edits.map((edit2) => ({ type: "edit", seq: edit2.seq, edits: [edit2] })),
     ...report2.claims.map((claim2) => ({ type: "claim", seq: claim2.seq, claim: claim2 }))
   ].sort((a, b) => a.seq - b.seq || MARK_ORDER[a.type] - MARK_ORDER[b.type]);
-  const width = GUTTER + Math.max(marks.length, 1) * STEP + 12;
+  const { shown, step } = fit(events);
+  const leftOut = events.length - shown.reduce((sum, mark) => sum + eventCount(mark), 0);
+  const counted2 = shown.some((mark) => eventCount(mark) > 1);
+  const width = GUTTER + Math.max(shown.reduce((sum, mark) => sum + slot(mark, step), 0), MAX_STEP) + 12;
   const parts = ["claims", "runs", "edits"].map(
     (track) => `<text x="6" y="${TRACK_Y[track] + 4}">${track}</text><line class="track" x1="${GUTTER - 8}" y1="${TRACK_Y[track]}" x2="${width - 6}" y2="${TRACK_Y[track]}"/>`
   );
-  marks.forEach((mark, rank) => {
-    const x = GUTTER + rank * STEP + STEP / 2;
+  let left = GUTTER;
+  for (const mark of shown) {
+    const x = left + slot(mark, step) / 2;
+    left += slot(mark, step);
     if (mark.type === "prompt") {
-      parts.push(`<g><title>${esc(`${clock(mark.timestamp)} prompt: a new turn starts`)}</title><line class="turn" x1="${x}" y1="8" x2="${x}" y2="${HEIGHT - 8}"/></g>`);
-    } else if (mark.type === "run") parts.push(runMark(mark.run, x));
-    else if (mark.type === "edit") parts.push(editMark(mark.edit, report2.session.cwd, x));
+      parts.push(`<g>${title(`${clock(mark.timestamp)} prompt: a new turn starts`)}<line class="turn" x1="${x}" y1="8" x2="${x}" y2="${HEIGHT - 8}"/></g>`);
+    } else if (mark.type === "run") parts.push(runMark(mark.runs, x));
+    else if (mark.type === "edit") parts.push(editMark(mark.edits, report2.session.cwd, x));
     else parts.push(claimMark(mark.claim, x));
-  });
-  return `<div class="scroll"><svg role="img" aria-label="Timeline of claims, runs and edits in log order" width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}">${parts.join("")}</svg></div><p class="legend">Log order, left to right. Claims: P proven, S stale, C contradicted, U unproven. Runs: filled circle passed, cross failed, hollow circle no readable result. Edits: filled square counted, hollow square docs or scratch path. Dashed line: a prompt.</p>`;
+  }
+  return `<div class="scroll"><svg role="img" aria-label="Timeline of claims, runs and edits in log order" width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}">${parts.join("")}</svg></div><p class="legend">Log order, left to right. Claims: P proven, S stale, C contradicted, U unproven. Runs: filled circle passed, cross failed, hollow circle no readable result. Edits: filled square counted, hollow square docs or scratch path. Dashed line: a prompt.` + (counted2 ? " A number under a mark counts consecutive edits, or repeats of one command with one outcome." : "") + (leftOut > 0 ? ` The first ${plural(leftOut, "event")} of this session did not fit and are not drawn.` : "") + "</p>";
 }
 function evidenceCell(claim2, cwd) {
   const lines = [esc(claim2.explanation)];
   const { run: run3 } = claim2;
   if (run3 !== null) {
-    lines.push(`<div class="ev"><b>run</b> ${clock(run3.timestamp)} <code>${esc(run3.command)}</code></div>`);
+    lines.push(`<div class="ev"><b>run</b> ${clock(run3.timestamp)} <code>${esc(briefCommand(run3.command, LEDGER_COMMAND_LIMIT))}</code></div>`);
     const result = resultText(run3);
     if (result !== null) lines.push(`<div class="ev"><b>result</b> ${esc(result)}</div>`);
     if (claim2.editsAfter.length > 0) lines.push(`<div class="ev"><b>edits</b> ${esc(editList(claim2.editsAfter, cwd))}</div>`);
@@ -2571,7 +2962,8 @@ function cardSection(card2, redacted) {
   if (lacking.length > LACKING_LIMIT) parts.push(`<p class="muted">+${lacking.length - LACKING_LIMIT} more</p>`);
   return `${parts.join("")}</section>`;
 }
-function renderHtml(document) {
+function renderHtml(source) {
+  const document = printableDocument(source);
   const totals = documentTotals(document);
   const claims = claimCount(totals);
   const items = VERDICTS.map((verdict) => {
@@ -2699,8 +3091,9 @@ function renderJson(document) {
 }
 
 // src/report/markdown.ts
+var COMMAND_LIMIT2 = 160;
 function cell(text) {
-  return text.replace(/\s+/g, " ").trim().replace(/[\\`*_[\]|]/g, (character) => `\\${character}`).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text.replace(/\s+/g, " ").trim().replace(/&(?=#?\w+;)/g, "&amp;").replace(/[\\`*_[\]|]/g, (character) => `\\${character}`).replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;").replace(/:\/\//g, ":&#47;&#47;").replace(/\bwww\./gi, (prefix) => `${prefix.slice(0, 3)}&#46;`);
 }
 function code(text) {
   const flat = text.replace(/\s+/g, " ").trim().replace(/`/g, "'").replace(/\|/g, "\\|");
@@ -2709,7 +3102,7 @@ function code(text) {
 function evidence(claim2) {
   const { run: run3 } = claim2;
   if (run3 === null) return cell(claim2.explanation);
-  const where = `${code(run3.command)} at ${clock(run3.timestamp)}`;
+  const where = `${code(briefCommand(run3.command, COMMAND_LIMIT2))} at ${clock(run3.timestamp)}`;
   const outcome = cell(outcomeText(run3));
   const notes = run3.notes.map((note) => ` Note: ${cell(note)}.`).join("");
   if (claim2.verdict === "PROVEN") return `Last passing run ${where} (${outcome}); no relevant edit after it.${notes}`;
@@ -2752,7 +3145,8 @@ function cardBlock(card2, version) {
   }
   return lines.join("\n");
 }
-function renderMarkdown(document) {
+function renderMarkdown(source) {
+  const document = printableDocument(source);
   const blocks = [];
   const showLedgers = document.mode === "ledger" || document.card === null;
   if (showLedgers && document.sessions.length > 0) {
@@ -2772,7 +3166,8 @@ var EXPLANATION_INDENT = " ".repeat(2 + VERDICT_WIDTH + 2 + KIND_WIDTH + 1);
 var EVIDENCE_INDENT = " ".repeat(2 + VERDICT_WIDTH + 2);
 var LABEL_WIDTH = 8;
 var MIN_WIDTH = 40;
-var READ_HINT = "Read one session:  sayswho --session <file>";
+var RUN_ROWS = 2;
+var READ_HINT = "Read one session:  sayswho --session <id>";
 var SHARE_HINT = "Share safely:  sayswho --all --redact";
 function painter(color) {
   const sgr = (code2, text) => color ? `\x1B[${code2}m${text}\x1B[0m` : text;
@@ -2783,40 +3178,54 @@ function painter(color) {
   };
 }
 function truncate(text, max) {
-  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}\u2026`;
+  return displayWidth(text) <= max ? text : `${fitWidth(text, Math.max(0, max - 1))}\u2026`;
 }
 function wrap(text, width) {
-  const flat = text.replace(/\s*\n\s*/g, " ").trim();
-  if (flat.length <= width) return [flat];
+  const flat = text.trim();
+  if (displayWidth(flat) <= width) return [flat];
   const lines = [];
   let line = "";
   for (let word of flat.split(/\s+/)) {
-    if (line !== "" && line.length + 1 + word.length > width) {
+    if (line !== "" && displayWidth(line) + 1 + displayWidth(word) > width) {
       lines.push(line);
       line = "";
     }
-    while (word.length > width) {
-      lines.push(word.slice(0, width));
-      word = word.slice(width);
+    while (displayWidth(word) > width) {
+      const piece = fitWidth(word, width) || Array.from(word).slice(0, 1).join("");
+      lines.push(piece);
+      word = word.slice(piece.length);
     }
     line = line === "" ? word : `${line} ${word}`;
   }
   if (line !== "") lines.push(line);
   return lines;
 }
+function commandRows(command, width) {
+  const lines = wrap(command, width);
+  if (lines.length <= RUN_ROWS) return lines;
+  const head = wrap(command, width - 2)[0] ?? "";
+  const characters = Array.from(command.trim());
+  const cut = (hidden) => `(+${hidden} chars) \u2026 `;
+  const room = width - cut(characters.length).length;
+  let tail = room > 0 ? characters.slice(-room) : [];
+  while (tail.length > 0 && displayWidth(tail.join("")) > room) tail = tail.slice(1);
+  const end = tail.join("").replace(/^\S*\s+/, "");
+  return [`${head} \u2026`, cut(characters.length - Array.from(head).length - Array.from(end).length) + end];
+}
 function claimLines(claim2, cwd, width, paint) {
   const room = width - EVIDENCE_INDENT.length;
   const [first2 = "", ...rest] = wrap(claim2.explanation, width - EXPLANATION_INDENT.length);
   const verdict = paint.verdict(claim2.verdict, claim2.verdict.padEnd(VERDICT_WIDTH));
   const lines = [`  ${verdict}  ${claim2.kind.padEnd(KIND_WIDTH)} ${first2}`.trimEnd(), ...rest.map((line) => EXPLANATION_INDENT + line)];
-  const evidence2 = (label, value) => {
-    const [head = "", ...more] = wrap(value, room - LABEL_WIDTH);
-    lines.push(`${EVIDENCE_INDENT}${paint.faint(label.padEnd(LABEL_WIDTH))}${head}`);
-    for (const line of more) lines.push(EVIDENCE_INDENT + " ".repeat(LABEL_WIDTH) + line);
+  const rows = (label, lead, [head = "", ...more]) => {
+    lines.push(`${EVIDENCE_INDENT}${paint.faint(label.padEnd(LABEL_WIDTH))}${lead}${head}`);
+    for (const line of more) lines.push(EVIDENCE_INDENT + " ".repeat(LABEL_WIDTH + lead.length) + line);
   };
+  const evidence2 = (label, value) => rows(label, "", wrap(value, room - LABEL_WIDTH));
   const { run: run3 } = claim2;
   if (run3 !== null) {
-    evidence2("run", `${clock(run3.timestamp)}  ${run3.command}`);
+    const time = `${clock(run3.timestamp)}  `;
+    rows("run", time, commandRows(run3.command, room - LABEL_WIDTH - time.length));
     const result = resultText(run3);
     if (result !== null) evidence2("result", result);
     if (claim2.editsAfter.length > 0) evidence2("edits", editList(claim2.editsAfter, cwd));
@@ -2874,12 +3283,12 @@ function cardBody(card2, redacted, width, paint) {
   const labels = shown.map((summary) => lackingLabel(summary.totals));
   const titles = shown.map((summary) => sessionTitle(summary.title, redacted));
   const fixed2 = 2 + 16 + 2 + 8 + 2 + 2 + Math.max(...labels.map((label) => label.length));
-  const titleWidth = Math.max(12, Math.min(Math.max(...titles.map((title) => title.length)), width - fixed2));
+  const titleWidth = Math.max(12, Math.min(Math.max(...titles.map(displayWidth)), width - fixed2));
   lines.push("", LACKING_HEADING);
   shown.forEach((summary, index) => {
     const when = dayAndClock(summary.startedAt).padEnd(16);
-    const title = truncate(titles[index] ?? "", titleWidth).padEnd(titleWidth);
-    lines.push(`  ${when}  ${shortId(summary.id).padEnd(8)}  ${title}  ${labels[index] ?? ""}`);
+    const title2 = padToWidth(truncate(titles[index] ?? "", titleWidth), titleWidth);
+    lines.push(`  ${when}  ${shortId(summary.id).padEnd(8)}  ${title2}  ${labels[index] ?? ""}`);
   });
   if (lacking.length > shown.length) lines.push(`  +${lacking.length - shown.length} more`);
   return lines;
@@ -2892,7 +3301,8 @@ function reportCard(card2, redacted, width, paint) {
   lines.push(...oneLine.length <= width ? [oneLine] : hints, ...wrap(observedLine(), width));
   return lines.join("\n");
 }
-function renderTerminal(document, options) {
+function renderTerminal(source, options) {
+  const document = printableDocument(source);
   const paint = painter(options.color);
   const width = Math.max(MIN_WIDTH, Math.floor(options.width) || 80);
   const blocks = [];
@@ -2905,30 +3315,35 @@ function renderTerminal(document, options) {
 }
 
 // src/cli.ts
-var HELP = `sayswho ${VERSION}: checks what the agent said about tests, build, lint and typecheck against the session log
+var HELP = `sayswho ${VERSION}: checks what the agent said about tests, build, lint and
+typecheck against the session log
 
 Usage
-  sayswho [options]         ledger for the latest Claude Code session of the current directory
-  sayswho --all [options]   report card across every project under the Claude directory
-  sayswho demo [options]    the four bundled synthetic sessions: ledgers, then the report card
+  sayswho [options]        ledger for the latest Claude Code session here
+  sayswho --all [options]  report card across every project
+  sayswho demo [options]   four bundled synthetic sessions, then the card
 
 Scope
-  --all                     every project folder (report card)
-  --since <when>            sessions modified since <N>d, <N>h or YYYY-MM-DD (report card)
-  --session <file>          read this Claude Code .jsonl file
-  --input <file>            read a generic JSON transcript (docs/generic-input.md)
-  --project <dir>           use <dir> instead of the current directory
-  --claude-dir <dir>        Claude directory (default: $CLAUDE_CONFIG_DIR, else ~/.claude)
+  --all                 every project folder (report card)
+  --since <when>        sessions modified since <N>d, <N>h or YYYY-MM-DD
+                        (report card)
+  --session <file|id>   read one Claude Code session: a .jsonl file, or an
+                        id (or its first characters) as the card lists it
+  --input <file>        read a generic JSON transcript (docs/generic-input.md)
+  --project <dir>       use <dir> instead of the current directory
+  --claude-dir <dir>    Claude directory (default: $CLAUDE_CONFIG_DIR, else
+                        ~/.claude)
 
 Output
-  --format <name>           terminal (default), json, markdown or html
-  --json                    same as --format json
-  -o, --out <file>          write the report to <file> instead of stdout
-  --redact                  hash paths, drop command arguments, claim text and titles
-  --no-color                disable colour
-  --fail-on <verdicts>      exit 1 if any claim is stale, contradicted or unproven (comma list)
-  -h, --help                show this help
-  -V, --version             print the version
+  --format <name>       terminal (default), json, markdown or html
+  --json                same as --format json
+  -o, --out <file>      write the report to <file> instead of stdout
+  --redact              hash paths, drop command arguments, claim text, titles
+  --no-color            disable colour
+  --fail-on <verdicts>  exit 1 if any claim has one of these verdicts:
+                        comma list of stale, contradicted, unproven
+  -h, --help            show this help
+  -V, --version         print the version
 
 Verdicts (evidence status, read from the log)
   PROVEN        a passing run exists and no relevant edit followed it
@@ -2937,11 +3352,13 @@ Verdicts (evidence status, read from the log)
   UNPROVEN      no readable passing run; the reason is always given
 
 Exit codes
-  0  success    1  --fail-on matched    2  usage error or unreadable input    3  internal error
+  0  success              2  usage error or unreadable input
+  1  --fail-on matched    3  internal error
 
 Examples
   sayswho
   sayswho --all --since 30d --redact
+  sayswho --session d4a1b2c3
   sayswho --format markdown >> pr-body.md
   sayswho --format html --out timeline.html
   sayswho --fail-on contradicted,stale
@@ -2952,12 +3369,18 @@ var VALUE_FLAGS = ["--since", "--session", "--input", "--project", "--claude-dir
 var SWITCHES = ["--all", "--json", "--redact", "--no-color"];
 var FORMATS = ["terminal", "json", "markdown", "html"];
 var FAIL_ON_VERDICTS = ["STALE", "CONTRADICTED", "UNPROVEN"];
-function parseArgs(argv) {
+function strayArgumentHint(arg, cwd) {
+  if (/\.json$/i.test(arg)) return `To read a generic JSON transcript: sayswho --input ${arg}`;
+  if (/\.jsonl$/i.test(arg) || existsSync(resolve4(cwd, arg))) return `To read a session file: sayswho --session ${arg}`;
+  return `The only command is "demo". ${USAGE_HINT}`;
+}
+function parseArgs(argv, cwd) {
   const parsed = { demo: false, values: /* @__PURE__ */ new Map(), switches: /* @__PURE__ */ new Set() };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? "";
     if (!arg.startsWith("-")) {
-      if (arg !== "demo" || parsed.demo) throw usage(`unexpected argument "${arg}"`, `The only command is "demo". ${USAGE_HINT}`);
+      if (arg === "help" && argv.length === 1) return "help";
+      if (arg !== "demo" || parsed.demo) throw usage(`unexpected argument "${arg}"`, strayArgumentHint(arg, cwd));
       parsed.demo = true;
       continue;
     }
@@ -3043,9 +3466,9 @@ function resolveScope(args, io) {
       "--since filters the sessions sayswho discovers; --session and --input name one file."
     );
   }
-  if (session !== void 0) return { kind: "file", path: session, harness: "claude-code" };
-  if (input !== void 0) return { kind: "file", path: input, harness: "generic" };
   const projectsDir = claudeProjectsDir(io.env, args.values.get("--claude-dir"));
+  if (session !== void 0) return { kind: "file", path: session, harness: "claude-code", projectsDir };
+  if (input !== void 0) return { kind: "file", path: input, harness: "generic", projectsDir };
   const projectDir = resolve4(io.cwd, args.values.get("--project") ?? ".");
   if (args.switches.has("--all") || since !== void 0) {
     return {
@@ -3100,22 +3523,59 @@ function hasNoRecords(report2) {
   const { session } = report2;
   return session.startedAt === null && session.cwd === null && session.versions.length === 0 && report2.prompts.length === 0;
 }
-async function analyzeGivenFile(path, harness, io) {
+var CANDIDATES_SHOWN = 10;
+async function resolveSessionPath(value, projectsDir, io) {
+  const path = resolve4(io.cwd, value);
+  if (existsSync(path) || !/^[\w-]+$/.test(value)) return path;
+  let files;
+  try {
+    files = await discoverSessions({ projectsDir, projectDir: null, sinceMs: null });
+  } catch (error) {
+    if (error instanceof SayswhoError) return path;
+    throw error;
+  }
+  const matches = files.filter((file) => file.sessionId.startsWith(value));
+  const [only] = matches;
+  if (only !== void 0 && matches.length === 1) return only.path;
+  if (only === void 0) {
+    throw new SayswhoError(
+      "not-found",
+      `no file and no session id starting with "${value}"`,
+      `Looked in ${io.cwd} and ${projectsDir}. Pass a .jsonl path, or a session id from "sayswho --all".`
+    );
+  }
+  const shown = matches.slice(0, CANDIDATES_SHOWN).map((file) => `${file.sessionId}  ${file.path}`);
+  if (matches.length > shown.length) shown.push(`and ${matches.length - shown.length} more`);
+  throw new SayswhoError(
+    "usage",
+    `session id "${value}" matches ${matches.length} sessions`,
+    ["Give more of the id, or the file:", ...shown].join("\n  ")
+  );
+}
+function isZeroBytes(path) {
+  try {
+    return statSync(path).size === 0;
+  } catch {
+    return false;
+  }
+}
+async function analyzeGivenFile(given, harness, projectsDir, io) {
+  const path = harness === "claude-code" ? await resolveSessionPath(given, projectsDir, io) : resolve4(io.cwd, given);
   const looksLikeSessionLog = /\.jsonl$/i.test(path);
   let report2;
   try {
-    report2 = await analyzeFile(resolve4(io.cwd, path), harness);
+    report2 = await analyzeFile(path, harness);
   } catch (error) {
     if (error instanceof SayswhoError && harness === "generic" && looksLikeSessionLog && !error.message.startsWith("cannot read ")) {
-      throw new SayswhoError(error.code, error.message, `This looks like a Claude Code session log; pass it with --session ${path}`);
+      throw new SayswhoError(error.code, error.message, `This looks like a Claude Code session log; pass it with --session ${given}`);
     }
     throw error;
   }
-  if (harness === "claude-code" && !looksLikeSessionLog && hasNoRecords(report2)) {
+  if (harness === "claude-code" && hasNoRecords(report2) && !(looksLikeSessionLog && isZeroBytes(path))) {
     throw new SayswhoError(
       "input",
-      `cannot read ${path}: it holds no Claude Code session records`,
-      `If it is a generic JSON transcript, pass it with --input ${path}`
+      `cannot read ${given}: it holds no Claude Code session records`,
+      looksLikeSessionLog ? "A Claude Code log has user and assistant records with a sessionId; this file has none." : `If it is a generic JSON transcript, pass it with --input ${given}`
     );
   }
   return report2;
@@ -3163,7 +3623,7 @@ async function buildDocument(scope, io) {
       return document("ledger", reports, aggregate(reports));
     }
     case "file":
-      return document("ledger", [await analyzeGivenFile(scope.path, scope.harness, io)], null);
+      return document("ledger", [await analyzeGivenFile(scope.path, scope.harness, scope.projectsDir, io)], null);
     case "latest": {
       const [latest] = await discoverSessions({ projectsDir: scope.projectsDir, projectDir: scope.projectDir, sinceMs: null });
       if (latest === void 0) {
@@ -3210,7 +3670,7 @@ function writeReport(text, out, io) {
 `);
 }
 async function run2(argv, io) {
-  const args = parseArgs(argv);
+  const args = parseArgs(argv, io.cwd);
   if (args === "help") {
     io.stdout(HELP);
     return EXIT_OK;
@@ -3243,13 +3703,18 @@ async function main(argv, io) {
 
 // src/bin.ts
 var outputFailed = false;
-var onStreamError = (error) => {
+process.stdout.on("error", (error) => {
+  if (error.code === "EPIPE" || outputFailed) return;
+  outputFailed = true;
+  process.exitCode = EXIT_USAGE;
+  process.stderr.write(`sayswho: cannot write the report to stdout: ${error.message}
+`);
+});
+process.stderr.on("error", (error) => {
   if (error.code === "EPIPE" || outputFailed) return;
   outputFailed = true;
   process.exitCode = EXIT_INTERNAL;
-};
-process.stdout.on("error", onStreamError);
-process.stderr.on("error", onStreamError);
+});
 function fail(message) {
   process.stderr.write(`sayswho: ${message}
 `);
