@@ -13,7 +13,7 @@ const READ_TYPES = new Set(['user', 'assistant', 'attachment', 'system', 'ai-tit
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const EXIT_CODE = /^Exit code (\d+)/;
 const STALE_READ_NOTE =
-  /\[This command modified \d+ files? you've previously read: (.+)\. Call Read before editing\.\]\s*$/;
+  /\[This command modified (\d+) files? you've previously read: (.+)\. Call Read before editing\.\]\s*$/;
 /** Openings of `user` text the harness wrote itself; used only when a record has no `origin`. */
 const HARNESS_TEXT_PREFIXES = [
   '<task-notification>',
@@ -69,6 +69,11 @@ class SessionBuilder {
   private readonly events: SessionEvent[] = [];
   private readonly seenUuids = new Set<string>();
   private readonly pending = new Map<string, PendingTool>();
+  /**
+   * The command whose result said it modified N files, until the next record that is not a file-changed notice.
+   * The notices that follow it directly report that command's own writes, at most N of them.
+   */
+  private noticeRun: { seq: number; budget: number } | null = null;
   private readonly messages = new Map<string, OpenMessage>();
   private readonly keepOutput: (command: string) => boolean;
   private sessionId: string | null = null;
@@ -162,6 +167,7 @@ class SessionBuilder {
   }
 
   private assistant(rec: Json, seq: number, timestamp: string | null): void {
+    this.noticeRun = null;
     const message = rec.message;
     if (!isObject(message) || message.model === '<synthetic>') return;
     const messageId = message.id;
@@ -198,6 +204,7 @@ class SessionBuilder {
   }
 
   private user(rec: Json, seq: number, timestamp: string | null): void {
+    this.noticeRun = null;
     const content = isObject(rec.message) ? rec.message.content : undefined;
     const results = Array.isArray(content)
       ? content.filter((block): block is Json => isObject(block) && block.type === 'tool_result')
@@ -255,6 +262,8 @@ class SessionBuilder {
         benignNonZero: typeof tur.returnCodeInterpretation === 'string',
         harnessFailureFlag: stringOrNull(tur.hiddenRunFailure),
       });
+      const note = STALE_READ_NOTE.exec(text);
+      if (note !== null) this.noticeRun = { seq, budget: Number(note[1]) };
       for (const path of shellEditPaths(tur, text)) {
         this.events.push({ kind: 'edit', seq, timestamp, path: absolutise(path, tool.cwd), source: 'shell' });
       }
@@ -273,7 +282,13 @@ class SessionBuilder {
       this.events.push({ kind: 'prompt', seq, timestamp });
     } else if (attachment.type === 'edited_text_file' && typeof attachment.filename === 'string') {
       const path = absolutise(attachment.filename, stringOrNull(rec.cwd));
-      this.events.push({ kind: 'edit', seq, timestamp, path, source: 'external' });
+      const own = this.noticeRun;
+      if (own !== null && own.budget > 0) {
+        own.budget -= 1;
+        this.events.push({ kind: 'edit', seq: own.seq, timestamp, path, source: 'shell' });
+      } else {
+        this.events.push({ kind: 'edit', seq, timestamp, path, source: 'external' });
+      }
     }
   }
 }
@@ -305,7 +320,7 @@ function shellEditPaths(tur: Json, text: string): string[] {
   if (paths.size === 0) {
     const note = STALE_READ_NOTE.exec(text);
     if (note !== null) {
-      for (const path of (note[1] as string).split(', ')) paths.add(path);
+      for (const path of (note[2] as string).split(', ')) paths.add(path);
     }
   }
   return [...paths];

@@ -91,11 +91,17 @@ function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null, u
     case 'edits-after-failed-run':
       return `The last readable ${label} run failed, but relevant edits followed it and no later run can be read.`;
     case 'working-tree-changed':
-      return `The last ${label} run passed; a later command (git, or a fixer run on the whole tree) changed the working tree, and the log does not say which files.`;
+      return `The last ${label} run passed; a later command (git, a fixer run on the whole tree, or a recursive delete of a directory) changed the working tree, and the log does not say which files.`;
     case 'unrecognised-later-run':
       return `The last recognised ${label} run predates later edits, but a later command that sayswho does not recognise printed a ${KIND_WORD[kind]} result.`;
   }
 }
+
+/** A recursive `rm` somewhere in the command line. */
+const REMOVES_TREE = /(?:^|[\s;&|(])rm\s+(?:-\w+\s+)*-[a-zA-Z]*[rR]/;
+
+/** An absolute directory a command moves to or points a tool at: `cd /repo`, `npm --prefix /repo`, `git -C /repo`. */
+const NAMED_DIRECTORY = /(?:\bcd|--prefix|-C|--cwd|--dir|--root)[\s=]+(?:"(\/[^"]+)"|'(\/[^']+)'|(\/[^\s"';&|)]+))/g;
 
 function collectRuns(runEvents: RunEvent[]): EvidenceRun[] {
   return runEvents.flatMap((run) =>
@@ -111,15 +117,31 @@ function collectEdits(session: Session): EditRef[] {
     const key = `${edit.seq}\0${edit.path}`;
     if (seen.has(key)) return;
     seen.add(key);
-    edits.push({ ...edit, relevant: isRelevantEdit(edit.path, session.meta.cwd) });
+    edits.push({ ...edit, relevant: isRelevantEdit(edit.path, session.meta.cwd) && inWorkRoot(edit.path) });
   };
+  // Where checks ran: the session's directory, plus every directory a runner command started in or named.
+  // A file written anywhere else (a scratch script under the home directory) is not something those checks read.
+  const workRoots = new Set<string>();
+  const inWorkRoot = (path: string): boolean =>
+    workRoots.size === 0 || !path.startsWith('/') || [...workRoots].some((dir) => path === dir || path.startsWith(dir === '/' ? dir : `${dir}/`));
   const shell: Omit<EditRef, 'relevant'>[] = [];
+  const root = session.meta.cwd === null ? null : resolve(session.meta.cwd);
+  if (root !== null) workRoots.add(root);
   const runSeqs: number[] = [];
   for (const event of session.events) {
     if (event.kind !== 'run') continue;
     runSeqs.push(event.seq);
-    for (const written of analyzeCommand(event.command).writes) {
-      const path = event.cwd === null ? written : resolve(event.cwd, written);
+    const removesTree = REMOVES_TREE.test(event.command);
+    const analysis = analyzeCommand(event.command);
+    if (root !== null && analysis.invocations.length > 0) {
+      if (event.cwd !== null) workRoots.add(resolve(event.cwd));
+      for (const named of event.command.matchAll(NAMED_DIRECTORY)) workRoots.add(resolve(named[1] ?? named[2] ?? (named[3] as string)));
+    }
+    for (const written of analysis.writes) {
+      let path = event.cwd === null ? written : resolve(event.cwd, written);
+      // `rm -r data/old`: a directory went, and the log does not say what was in it. That is a change to the
+      // working tree with no file named, not a known source edit.
+      if (removesTree && root !== null && !/\.[^./]+$/.test(path) && isRelevantEdit(path, session.meta.cwd)) path = root;
       shell.push({ seq: event.seq, timestamp: event.timestamp, path, source: 'shell' });
     }
   }
@@ -217,8 +239,9 @@ function unknownReason(run: EvidenceRun): UnprovenReason {
 
 /** True when a command no runner matched printed a line that a `kind` parser reads without doubt (a wrapper script, usually). */
 function printsResult(kind: ClaimKind, run: RunEvent): boolean {
-  const program = programOf(run.command);
-  if (program === null || NEVER_A_RUNNER.has(program)) return false;
+  // `cd /repo && scripts/verify.sh | tail`: the wrapper is a later segment, so every segment's program is looked at.
+  const programs = run.command.split(/&&|\|\||[;|\n]/).map(programOf);
+  if (!programs.some((program) => program !== null && !NEVER_A_RUNNER.has(program))) return false;
   const lines = outputLines(run.output);
   return PARSERS.some(
     ({ runner, parse }) =>

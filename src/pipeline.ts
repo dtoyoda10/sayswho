@@ -8,7 +8,8 @@ import { judgeSession } from './verdict.js';
 const LOCAL_SCRIPT = /^(?:\w+=\S*\s+)*(?:(?:bash|sh|zsh)\s+)?(?:\.\/[\w.@+-]+|[\w.@+-]+(?:\/[\w.@+-]+)+)(?:\s|$)|^just\s/;
 
 function keepOutput(command: string): boolean {
-  return isRunnerCommand(command) || LOCAL_SCRIPT.test(command.trim());
+  // `cd /repo && scripts/verify.sh`: the wrapper may be any segment of the line, not only the first.
+  return isRunnerCommand(command) || command.split(/&&|\|\||[;\n]/).some((segment) => LOCAL_SCRIPT.test(segment.trim()));
 }
 
 /** Reads one transcript (dropping the output of commands that are neither a runner nor a local script) and judges it. */

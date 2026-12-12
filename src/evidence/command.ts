@@ -941,6 +941,8 @@ export function analyzeCommand(command: string): ShapedAnalysis {
       directory = nextDirectory(directory, words);
     } else {
       for (const path of [...writesOf(simple), ...redirectTargets(simple.redirects)]) {
+        // `$OUT/report.json` after a `cd` is still a place the log does not give: joining it to the directory would invent a project path.
+        if (!isResolvable(path)) continue;
         if (path.startsWith('/') || path.startsWith('~') || directory === '') writes.push(path);
         else if (directory !== null) writes.push(posix.join(directory, path));
         // After `cd "$SCRATCH"` the log does not say where a relative path lands: not counted as an edit.

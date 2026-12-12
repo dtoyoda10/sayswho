@@ -20,6 +20,7 @@ const IRRELEVANT_EXTENSIONS = new Set([
   '.db-shm',
   '.sqlite',
   '.sqlite3',
+  '.egg-info',
 ]);
 
 const IRRELEVANT_BASE_NAMES = new Set(['license', 'changelog', 'readme', 'notice', 'authors', '.gitignore']);
