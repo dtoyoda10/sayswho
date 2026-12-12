@@ -552,6 +552,23 @@ function shapeOf(parsed: Parsed, index: number, pipefail: boolean): Shape {
       if (last.redirects.some(isFile)) outputRedirected = true;
       after = last.op;
     }
+    // A failing command skips the rest of its `&&` chain, so the operator that ends the chain decides what
+    // hides its status: `lint && build; echo done` exits 0 whether or not lint passed.
+    while (after === '&&') {
+      const skipped = groups
+        .filter((group) => group.start === at && !(group.start <= index && group.end >= index))
+        .reduce<Group | undefined>((widest, group) => (widest === undefined || group.end > widest.end ? group : widest), undefined);
+      if (skipped !== undefined) {
+        after = skipped.op;
+        at = skipped.end + 1;
+        continue;
+      }
+      while (commands[at]?.op === '|') at++;
+      const last = commands[at];
+      if (last === undefined || at > limit) return;
+      after = last.op;
+      at++;
+    }
     if (after === '||') masks.add('or-fallback');
     else if (after === '&') masks.add('background');
     else if (after === ';' && at <= limit) masks.add('semicolon');
@@ -606,6 +623,14 @@ function redirectTargets(redirects: Redirect[]): string[] {
   return redirects.filter((r) => isFile(r) && r.target !== '' && r.target !== '/dev/null').map((r) => r.target);
 }
 
+/**
+ * A target that starts with a shell expansion (`$OUT/report.json`, `$(mktemp)`) names a place the log does not
+ * give. Counting it as an edit inside the project would turn passing runs STALE on scratch-file writes.
+ */
+function isResolvable(path: string): boolean {
+  return !path.startsWith('$');
+}
+
 /** Splits a shell command line into segments and finds runner invocations, exit-status masks and file writes. */
 export function analyzeCommand(command: string): CommandAnalysis {
   const parsed = parse(String(command ?? ''));
@@ -621,7 +646,7 @@ export function analyzeCommand(command: string): CommandAnalysis {
     invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
   });
   for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
-  return { invocations, writes: [...new Set(writes)] };
+  return { invocations, writes: [...new Set(writes)].filter(isResolvable) };
 }
 
 const RUNNER_HINT =
