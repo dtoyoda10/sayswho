@@ -1,0 +1,67 @@
+name: Runner request
+description: Ask for a test runner, build tool, linter or type checker to be recognised, or report one whose output is misread.
+title: "runner: "
+labels: ["runner"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The list of recognised runners is in docs/runners.md. Output samples are what make a parser possible:
+        please replace project names and paths in them, and keep the result lines exactly as the tool printed them.
+  - type: input
+    id: tool
+    attributes:
+      label: Tool and version
+      placeholder: "phpunit 11.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What it is evidence for
+      multiple: true
+      options:
+        - tests
+        - build
+        - lint
+        - typecheck
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Command lines as an agent runs them
+      render: shell
+      placeholder: |
+        vendor/bin/phpunit
+        composer test 2>&1 | tail -20
+    validations:
+      required: true
+  - type: textarea
+    id: passing
+    attributes:
+      label: Output of a passing run
+      description: The last 20 lines are enough.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: failing
+    attributes:
+      label: Output of a failing run
+      description: The last 20 lines are enough.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: exit
+    attributes:
+      label: Exit status on success and on failure
+      placeholder: "0 on success, 1 on test failure, 2 on error"
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction check
+      options:
+        - label: The samples above contain no private code, paths or secrets.
+          required: true

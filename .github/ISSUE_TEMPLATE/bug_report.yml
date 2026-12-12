@@ -1,0 +1,57 @@
+name: Bug report
+description: A crash, an error message that did not help, or output that is broken.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a verdict that looks off, use the "Wrong verdict" form instead.
+        Please do not attach a session log: it contains your prompts, code and command output.
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran
+      render: shell
+      placeholder: sayswho --all --since 30d
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The full error output, with paths and project names changed if they are private.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`sayswho --version`, `claude --version`, `node --version`"
+      placeholder: "sayswho 0.1.0, Claude Code 2.1.341, Node 24.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: demo
+    attributes:
+      label: Does `sayswho demo` work?
+      options:
+        - "Yes"
+        - "No"
+        - Not tried
+    validations:
+      required: true
