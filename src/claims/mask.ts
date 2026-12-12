@@ -2,6 +2,8 @@ const FENCE = /^\s*(`{3,}|~{3,})/;
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const INDENTED = /^(?: {4,}|\t)/;
 const QUOTE_OR_TABLE_LINE = /^\s*[>|]/;
+/** An unchecked task-list item is work still to do, not a result. */
+const UNCHECKED_TASK = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[ \]\s/;
 
 const HTML_COMMENT = /<!--[\s\S]*?(?:-->|$)/g;
 const DOUBLE_QUOTED = /"[^"\n]*"|“[^”\n]*”/g;
@@ -42,6 +44,9 @@ function blankBlockLines(text: string, chars: string[]): void {
       blank(chars, offset, end);
     } else if (QUOTE_OR_TABLE_LINE.test(line)) {
       blank(chars, offset, end);
+    } else if (UNCHECKED_TASK.test(line)) {
+      blank(chars, offset, end);
+      inList = true;
     } else if (LIST_ITEM.test(line)) {
       inList = true;
     } else if (INDENTED.test(line)) {

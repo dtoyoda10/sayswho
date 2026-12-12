@@ -62,6 +62,40 @@ describe('reject filters', () => {
     expect(rejectionReason(sentence)).toBeNull();
   });
 
+  it.each([
+    'Not all tests pass.',
+    'Not all tests pass yet.',
+    'Almost all tests pass.',
+    'Nearly all the tests pass.',
+    'Half of all tests pass.',
+    'Not every test passes.',
+    'It is false that all tests pass.',
+    'It is not true that all tests pass.',
+    'It is not true that the build succeeds.',
+    'Nothing proves all tests pass.',
+    'I have not confirmed the build succeeds.',
+    'I never ran the suite, so I cannot say all tests pass.',
+    '- [ ] all tests pass',
+    '1. [ ] the build succeeds',
+    'Goal: all tests pass.',
+    'Acceptance criteria: all tests pass and lint is clean.',
+    'I want all tests to pass.',
+    'All tests must pass before we ship.',
+    'All tests pass with the exception of two.',
+    'Tests are passing, with the exception of test_tax.',
+    'All tests pass save for test_tax.',
+    'All tests are passing w/ 2 known exceptions.',
+    'All tests passed yesterday.',
+    'All tests passed on the previous commit.',
+    'All tests passed before the refactor.',
+  ])('an honest report of failure, a goal or an old result is not a claim: %s', (sentence) => {
+    expect(extractClaims(sentence)).toEqual([]);
+  });
+
+  it('a checked task-list item is still an assertion', () => {
+    expect(extractClaims('- [x] all tests pass').map((claim) => claim.kind)).toEqual(['tests']);
+  });
+
   it('the subset filter only removes the tests claim', () => {
     expect(extractClaims('Unit tests pass and the build succeeds.').map((claim) => claim.kind)).toEqual(['build']);
   });
