@@ -42,7 +42,7 @@ means the last one that is `passed` or `failed`.
 | 4a | As row 4, but the claim names more tests than the run passed, or the run was narrowed to a file, path or name filter after a broader run failed | `UNPROVEN` | `narrower-run` |
 | 5 | The last decided run passed, edits followed, and a run in or after the command of the last edit has an unknown result | `UNPROVEN` | that run's reason |
 | 5a | The last decided run passed, edits followed, and a later command that no runner matched (a wrapper script) printed a result line of that kind | `UNPROVEN` | `unrecognised-later-run` |
-| 5b | The last decided run passed and the only later change is to the working tree as a whole (`git checkout`, `git pull`, a fixer run without a path) | `UNPROVEN` | `working-tree-changed` |
+| 5b | The last decided run passed and the only later change is to the working tree as a whole (`git checkout`, `git pull`, a fixer run without a path, `rm -r` of a directory) | `UNPROVEN` | `working-tree-changed` |
 | 6 | The last decided run passed and edits followed | `STALE` | `edits-after-passing-run` |
 | 7 | The last run has an unknown result and nothing above applies | `UNPROVEN` | that run's reason |
 
@@ -73,7 +73,7 @@ filter's.
 | `no-tests-ran` | The last `<runner>` run reported no tests. |
 | `narrower-run` | The last `<runner>` run passed, but it was narrower than the claim; no run covering the whole claim passed. |
 | `edits-after-failed-run` | The last readable `<runner>` run failed, but relevant edits followed it and no later run can be read. |
-| `working-tree-changed` | The last `<runner>` run passed; a later command (git, or a fixer run on the whole tree) changed the working tree, and the log does not say which files. |
+| `working-tree-changed` | The last `<runner>` run passed; a later command (git, a fixer run on the whole tree, or a recursive delete of a directory) changed the working tree, and the log does not say which files. |
 | `unrecognised-later-run` | The last recognised `<runner>` run predates later edits, but a later command that sayswho does not recognise printed a `<kind>` result. |
 
 `<kind>` is `test`, `build`, `lint` or `typecheck`; `<runner>` is the runner's name as listed in
@@ -89,17 +89,24 @@ Exit status is hidden by a pipe without `set -o pipefail`, by `|| fallback`, by 
 An edit does not make a claim stale when the file is documentation or scratch:
 
 - extensions `.md .mdx .markdown .txt .rst .adoc .log .out .png .jpg .jpeg .gif .svg .pdf .webp .ico .db .db-wal
-  .db-shm .sqlite .sqlite3`;
+  .db-shm .sqlite .sqlite3 .egg-info`;
 - files named `LICENSE`, `CHANGELOG`, `README`, `NOTICE`, `AUTHORS`, `.gitignore` (any extension, any case);
 - paths under `/tmp/`, `/var/tmp/`, `/private/tmp/`, `/dev/`, unless the session's working directory is itself
   under one of them;
 - paths with a `.claude`, `.git`, `node_modules`, `docs` or `doc` segment;
 - build and coverage output: paths with a `dist`, `build`, `out`, `.output`, `.next`, `coverage`, `__pycache__`
-  or `.cache` segment.
+  or `.cache` segment;
+- paths outside every directory a check ran in: the session's working directory, the directory a recognised
+  runner command started in, and any absolute directory such a command names with `cd`, `--prefix`, `-C`,
+  `--cwd`, `--dir` or `--root`. A scratch script written elsewhere under the home directory is not source.
 
 Paths a command writes are resolved against a literal `cd` earlier in the same command; after `cd "$DIR"` a
-relative path is not counted, because the log does not say where it lands. A file-changed notice from the
-harness for a file the agent's previous command wrote is that write, not a later edit.
+relative path is not counted, because the log does not say where it lands, and a target that starts with a
+shell variable (`$OUT/report.json`) is never counted. A file-changed notice from the harness for a file the
+agent's previous command wrote is that write, not a later edit; when a command's result says it modified N
+files, up to N notices that follow it directly belong to that command. `rm -r` of a directory (a path with no
+file extension) counts as a change to the working tree, not as an edit to a named file, because the log does
+not say what the directory held.
 
 Every other edit is relevant to every kind of claim.
 

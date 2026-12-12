@@ -272,6 +272,8 @@ Before release the verdicts were audited by hand against real sessions: 50 verdi
 more unclear), as were 3 of 18 `PROVEN` (found by a targeted count check, not a random sample) and 3 of 15
 `UNPROVEN`. Each error pattern was reproduced as a synthetic session under `fixtures/audit/` and either fixed or
 turned into `UNPROVEN` with a reason; the remaining verdicts were not audited one by one, so expect some errors.
+A second pass then checked the 11 verdicts that were still `STALE`: before its fixes 5 of the 11 were wrong and
+1 could not be settled in the time available, and those five patterns now have reproductions and fixes too.
 
 ## Output formats
 

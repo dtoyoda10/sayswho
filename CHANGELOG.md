@@ -37,6 +37,12 @@ First release.
   wrapper script (`unrecognised-later-run`) gives `UNPROVEN`, not `STALE`; build output, data files, paths after
   `cd` to another directory and the harness's notice for the agent's own write no longer count as edits;
   `python -B -m ...` is recognised.
+- A second audit pass over the verdicts that were still `STALE`, again with synthetic reproductions in
+  `fixtures/audit/`: a wrapper script that follows `cd DIR &&` is seen (`unrecognised-later-run`); a write to
+  `$VAR/file` after a `cd` is not placed inside the project; a file outside every directory a check ran in is
+  not a relevant edit; the harness's file-changed notices that directly follow a command reporting N modified
+  files belong to that command; `rm -r` of a directory is `working-tree-changed` (`UNPROVEN`), not `STALE`;
+  `.egg-info` is build output.
 - Claim patterns for label lines ("Tests: 12 passed") and "No TypeScript errors" / "tsc reports no errors".
 
 ### Known limits

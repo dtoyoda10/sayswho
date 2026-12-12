@@ -10,6 +10,10 @@ in `fixtures/runner-output/`). **Unverified** parsers are written from the tool'
 tested only against samples transcribed from that documentation; treat their results with more care and please
 send a correction if you see one misread.
 
+A project-local wrapper script (`scripts/verify.sh`, `./check`, `bash tools/ci.sh`, `just check`) is not a
+runner, but its output is kept wherever it sits in the command line (`cd /repo && scripts/verify.sh | tail`):
+a result line it prints after later edits makes the claim `UNPROVEN` (`unrecognised-later-run`), not `STALE`.
+
 | Runner | Matches | Evidence for | Parser |
 |---|---|---|---|
 | vitest | `vitest` (not `vitest bench`, `vitest init`) | tests | verified (5.1.2) |
