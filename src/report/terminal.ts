@@ -187,7 +187,7 @@ function cardBody(card: ReportCard, redacted: boolean, width: number, paint: Pai
     const title = padToWidth(truncate(titles[index] ?? '', titleWidth), titleWidth);
     lines.push(`  ${when}  ${shortId(summary.id).padEnd(8)}  ${title}  ${labels[index] ?? ''}`);
   });
-  if (lacking.length > shown.length) lines.push(`  +${lacking.length - shown.length} more`);
+  if (lacking.length > shown.length) lines.push(`  +${lacking.length - shown.length} more (add --format json for the full list)`);
   return lines;
 }
 
