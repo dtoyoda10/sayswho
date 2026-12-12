@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll } from 'vitest';
@@ -8,9 +8,9 @@ export const FIXTURES = join(import.meta.dirname, '..', '..', 'fixtures');
 
 type Json = Record<string, unknown>;
 
-/** A temp directory removed when the test file finishes. */
+/** A temp directory removed when the test file finishes. Resolved, because the temp root is a symlink on macOS. */
 export function scratchDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'sayswho-adapters-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sayswho-adapters-')));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

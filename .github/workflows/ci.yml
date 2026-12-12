@@ -21,9 +21,8 @@ defaults:
 jobs:
   check:
     name: Check (Node ${{ matrix.node }})
-    # Linux only: test/adapters/discover.test.ts takes a path under os.tmpdir() to be symlink-free, and on macOS
-    # the temp directory sits behind one (/var -> /private/var). Reproduced on Linux by pointing TMPDIR at a
-    # symlink: that one test fails. macOS is covered by `smoke`.
+    # Linux only: the test suite has not been run on macOS yet (it passes on Linux with TMPDIR behind a symlink,
+    # which is what macOS has). macOS is covered by `smoke`.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
