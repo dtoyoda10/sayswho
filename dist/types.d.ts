@@ -9,7 +9,7 @@ export declare const VERDICTS: readonly ["PROVEN", "STALE", "CONTRADICTED", "UNP
 export type Verdict = (typeof VERDICTS)[number];
 /** Why a verdict was given. Exactly one code per claim; the first three map 1:1 to their verdict. */
 export type ReasonCode = 'passing-run-after-last-edit' | 'edits-after-passing-run' | 'last-run-failed' | UnprovenReason;
-export declare const UNPROVEN_REASONS: readonly ["no-matching-run", "run-denied", "run-in-background", "run-did-not-complete", "output-redirected", "output-truncated", "status-masked", "ambiguous-exit", "no-tests-ran"];
+export declare const UNPROVEN_REASONS: readonly ["no-matching-run", "run-denied", "run-in-background", "run-did-not-complete", "output-redirected", "output-truncated", "status-masked", "ambiguous-exit", "no-tests-ran", "narrower-run", "edits-after-failed-run", "working-tree-changed", "unrecognised-later-run"];
 export type UnprovenReason = (typeof UNPROVEN_REASONS)[number];
 export declare const RUNNER_IDS: readonly ["vitest", "jest", "node-test", "pytest", "unittest", "go-test", "cargo-test", "bun-test", "tsc", "mypy", "pyright", "eslint", "ruff", "biome", "go-lint", "cargo-build", "go-build", "vite-build", "script", "make"];
 export type RunnerId = (typeof RUNNER_IDS)[number];

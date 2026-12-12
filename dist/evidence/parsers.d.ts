@@ -5,6 +5,11 @@ export interface ParsedResult {
     basis: StatusBasis;
     summary: string;
     counts: RunCounts | null;
+    /** When the output holds several result blocks: how many, and what the last one alone says. */
+    sequence?: {
+        blocks: number;
+        last: ParsedResult;
+    };
 }
 export interface ParseContext {
     filters: readonly OutputFilter[];

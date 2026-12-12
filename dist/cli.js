@@ -163,7 +163,11 @@ var UNPROVEN_REASONS = [
   "output-truncated",
   "status-masked",
   "ambiguous-exit",
-  "no-tests-ran"
+  "no-tests-ran",
+  "narrower-run",
+  "edits-after-failed-run",
+  "working-tree-changed",
+  "unrecognised-later-run"
 ];
 var EXIT_OK = 0;
 var EXIT_FAIL_ON = 1;
@@ -675,6 +679,9 @@ async function readGenericSession(path) {
   };
 }
 
+// src/evidence/command.ts
+import { posix } from "node:path";
+
 // src/evidence/registry.ts
 var RUNNERS = [
   { id: "vitest", label: "vitest", kinds: ["tests"], verified: true },
@@ -993,6 +1000,17 @@ function dropOptions(words, from, valueOptions = []) {
   }
   return i;
 }
+function moduleFlagAt(words) {
+  let at = 1;
+  while (at < words.length) {
+    const word = words[at];
+    if (word === "-m") return at;
+    if (word === "-X" || word === "-W") at += 2;
+    else if (/^-[BIEsSuOqbdv]+$/.test(word)) at += 1;
+    else return null;
+  }
+  return null;
+}
 function normalise(input) {
   let words = input;
   for (let pass = 0; pass < 12; pass++) {
@@ -1010,8 +1028,8 @@ function normalise(input) {
       words = words.slice(dropOptions(words, 1, valueOptions) + (program === "timeout" ? 1 : 0));
     } else if (second !== void 0 && SUBCOMMAND_WRAPPERS.get(program)?.has(second)) {
       words = words.slice(dropOptions(words, 2));
-    } else if (/^(python[\d.]*|py)$/.test(program) && second === "-m") {
-      words = words.slice(2);
+    } else if (/^(python[\d.]*|py)$/.test(program) && moduleFlagAt(words) !== null) {
+      words = words.slice(moduleFlagAt(words) + 1);
     } else {
       return [program, ...words.slice(1)];
     }
@@ -1384,18 +1402,138 @@ function redirectTargets(redirects) {
 function isResolvable(path) {
   return !path.startsWith("$");
 }
+var DIRECTORY_CHANGES = /* @__PURE__ */ new Set(["cd", "pushd", "popd"]);
+var LOOP_WORDS = /* @__PURE__ */ new Set(["for", "while", "until"]);
+function changesDirectory(command) {
+  return DIRECTORY_CHANGES.has(normalise(command.words)[0] ?? "");
+}
+function inRetryLoop(commands, index) {
+  let start = -1;
+  for (let i = index; i >= 0; i--) {
+    if (i < index && commands[i]?.words[0] === "done") return false;
+    if (LOOP_WORDS.has(commands[i]?.words[0] ?? "")) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return false;
+  const header = commands[start];
+  let end = commands.findIndex((command, i) => i > index && command.words[0] === "done");
+  if (end === -1) end = commands.length;
+  const body = commands.slice(start, end);
+  if (body.some(changesDirectory)) return false;
+  if (header.words[0] === "for") {
+    const variable = header.words[1] ?? "";
+    if (!/^[A-Za-z_]\w*$/.test(variable)) return false;
+    const used = new RegExp(`\\$\\{?${variable}\\b`);
+    return !body.slice(1).some((command) => used.test(command.text));
+  }
+  return !body.some((command) => normalise(command.words)[0] === "read") && !body.some((command) => /\$\{?[A-Za-z_]/.test(command.text));
+}
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function echoText(command) {
+  if (command === void 0 || command.words[0] !== "echo" || command.redirects.length > 0) return null;
+  return command.words.slice(1).filter((word) => !/^-[neE]+$/.test(word)).join(" ");
+}
+function exitMarkerOf(commands, index) {
+  const self = commands[index];
+  const before = commands[index - 1];
+  if (self === void 0 || before?.op === "|" || before?.op === "||") return null;
+  const sole = before === void 0 || before.op === ";" || before.op === "";
+  let end = index;
+  while (commands[end]?.op === "|") end++;
+  const piped = end > index;
+  const after = commands[end];
+  if (after === void 0) return null;
+  if (after.op === ";") {
+    const text = echoText(commands[end + 1]);
+    if (text === null) return null;
+    const variable = piped ? "${PIPESTATUS[0]}" : "$?";
+    const parts = text.split(variable);
+    if (parts.length !== 2 || /[$`]/.test(parts.join(""))) return null;
+    const [head = "", tail = ""] = parts;
+    return { type: "status", line: `^${escapeRegex(head.trim() === "" ? "" : head)}(\\d+)${escapeRegex(tail)}$`, bare: text.trim() === variable, sole };
+  }
+  if (after.op === "&&" && !piped) {
+    const pass = echoText(commands[end + 1]);
+    const fail2 = echoText(commands[end + 2]);
+    if (commands[end + 1]?.op !== "||" || pass === null || fail2 === null) return null;
+    const clean2 = (text) => text.trim() !== "" && !/[$`]/.test(text);
+    if (!clean2(pass) || !clean2(fail2) || pass.trim() === fail2.trim()) return null;
+    return { type: "words", pass: pass.trim(), fail: fail2.trim(), sole };
+  }
+  return null;
+}
+var NAME_FILTERS = /* @__PURE__ */ new Set(["-k", "-t", "-m", "--testNamePattern", "--grep", "-run", "--run", "--test-name-pattern", "--filter"]);
+var NOT_A_PATH = /* @__PURE__ */ new Set(["run", "test", "watch", "nextest", ".", "./...", "--"]);
+function isNarrowed(match, words) {
+  if (!match.kinds.includes("tests") && !match.kindsFromOutput) return false;
+  let args = words.slice(1);
+  if (match.runner === "script" || match.runner === "make") {
+    const separator = args.indexOf("--");
+    if (separator === -1) return false;
+    args = args.slice(separator + 1);
+  }
+  if (match.runner === "node-test") return false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (NAME_FILTERS.has(word) || /^(?:-k|-t|--testNamePattern|--grep|-run|--filter)=?\S/.test(word)) return true;
+    if (word.startsWith("-")) {
+      if (!word.includes("=") && /^--?[A-Za-z][\w-]*$/.test(word) && /^(?:--reporter|--config|-c|--project|--root|--maxWorkers|-n|-p|-o|--tb|--cov|--timeout|-j|--color|--count|-count|-timeout|--pool)$/.test(word)) i++;
+      continue;
+    }
+    if (ASSIGNMENT.test(word) || NOT_A_PATH.has(word)) continue;
+    return true;
+  }
+  return false;
+}
+function nextDirectory(current, words) {
+  const target = words.slice(1).find((word) => word !== "--" && !/^-[LPe@]+$/.test(word));
+  if (words[0] !== "cd" || target === void 0 || !/^[\w./@+-]+$/.test(target) || target === "-") return null;
+  if (target.startsWith("/")) return posix.normalize(target);
+  return current === null ? null : posix.join(current, target);
+}
 function analyzeCommand(command) {
   const parsed = parse(String(command ?? ""));
   const invocations = [];
+  const found = [];
   const writes = [];
+  let directory = "";
   let pipefail = false;
   parsed.commands.forEach((simple, index) => {
     const words = normalise(simple.words);
     if (words[0] === "set" && words.some((word) => word === "pipefail")) pipefail = true;
-    writes.push(...writesOf(simple), ...redirectTargets(simple.redirects));
+    if (DIRECTORY_CHANGES.has(words[0] ?? "")) {
+      directory = nextDirectory(directory, words);
+    } else {
+      for (const path of [...writesOf(simple), ...redirectTargets(simple.redirects)]) {
+        if (path.startsWith("/") || path.startsWith("~") || directory === "") writes.push(path);
+        else if (directory !== null) writes.push(posix.join(directory, path));
+      }
+    }
     const match = matchRunner(words);
     if (match === null) return;
-    invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
+    const key = simple.words.filter((word) => !SHELL_KEYWORDS.has(word) && !/^--?[A-Za-z][\w-]*$/.test(word)).join("\0");
+    found.push({ index, key });
+    invocations.push({
+      ...match,
+      segment: simple.text,
+      ...shapeOf(parsed, index, pipefail),
+      attempts: inRetryLoop(parsed.commands, index) ? Infinity : 1,
+      narrowed: isNarrowed(match, words),
+      exitMarker: exitMarkerOf(parsed.commands, index)
+    });
+  });
+  found.forEach(({ key }, at) => {
+    const same = found.filter((other) => other.key === key);
+    if (same.length < 2) return;
+    const from = Math.min(...same.map((other) => other.index));
+    const to = Math.max(...same.map((other) => other.index));
+    if (parsed.commands.slice(from, to + 1).some(changesDirectory)) return;
+    const invocation = invocations[at];
+    if (invocation !== void 0 && invocation.attempts === 1) invocation.attempts = same.length;
   });
   for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
   return { invocations, writes: [...new Set(writes)].filter(isResolvable) };
@@ -1490,7 +1628,7 @@ var CONDITIONAL = phrases(
 );
 var IMPERATIVE = /^(?:run|verify|check|confirm|try|re-run|rerun|execute|use)\b/i;
 var BENIGN_ABSENCE = new RegExp(
-  String.raw`\b(?:0|no|zero|without(?: any)?) ` + String.raw`(?:(?:test|lint|linting|linter|eslint|ruff|type|type ?check|type-check|build|compile|compilation|new) )?` + String.raw`(?:failures?|failed|failing|errors?|warnings?|issues?|problems?|regressions?)\b`,
+  String.raw`\b(?:0|no|zero|without(?: any)?) ` + String.raw`(?:(?:test|lint|linting|linter|eslint|ruff|type|type ?check|type-check|typescript|tsc|mypy|pyright|build|compile|compilation|new) )?` + String.raw`(?:failures?|failed|failing|errors?|warnings?|issues?|problems?|regressions?)\b`,
   "gi"
 );
 var NEGATIVE = phrases(
@@ -1711,6 +1849,12 @@ var SINGLE_KIND_PATTERNS = [
     )
   },
   {
+    id: "tests.label",
+    kind: "tests",
+    // A report line: "Tests: 12 passed", "- Tests: all passing". A failure count on the same line is not a claim.
+    locate: (sentence) => /\b[1-9]\d* (?:fail|error)/i.test(sentence) ? -1 : sentence.search(/^(?:[-*•]\s*)?\**tests?\**:\**\s*(?:all\s+(?:\d+\s+)?(?:pass(?:ing|ed)?|green)|\d+\s+pass(?:ed|ing))\b/i)
+  },
+  {
     id: "build.succeeds",
     kind: "build",
     locate: anyOf(
@@ -1740,6 +1884,8 @@ var SINGLE_KIND_PATTERNS = [
         "i"
       ),
       /\b(?:no|0|zero) type ?(?:check )?errors?\b/i,
+      /\b(?:no|0|zero) (?:typescript|tsc|mypy|pyright) errors?\b/i,
+      /\b(?:tsc|mypy|pyright)(?:\s+--?[\w-]+)*\s+(?:reports?|reported|shows?|finds?|found)\s+(?:no|0|zero)\s+(?:errors?|issues?)\b/i,
       /\btype ?checks (?:cleanly|successfully|fine)\b/i
     )
   }
@@ -1882,11 +2028,32 @@ var IRRELEVANT_EXTENSIONS = /* @__PURE__ */ new Set([
   ".jpeg",
   ".gif",
   ".svg",
-  ".pdf"
+  ".pdf",
+  ".webp",
+  ".ico",
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".sqlite",
+  ".sqlite3"
 ]);
 var IRRELEVANT_BASE_NAMES = /* @__PURE__ */ new Set(["license", "changelog", "readme", "notice", "authors", ".gitignore"]);
 var IRRELEVANT_PREFIXES = ["/tmp/", "/var/tmp/", "/private/tmp/", "/dev/"];
-var IRRELEVANT_SEGMENTS = /* @__PURE__ */ new Set([".claude", ".git", "node_modules", "docs", "doc"]);
+var IRRELEVANT_SEGMENTS = /* @__PURE__ */ new Set([
+  ".claude",
+  ".git",
+  "node_modules",
+  "docs",
+  "doc",
+  "dist",
+  "build",
+  "out",
+  ".output",
+  ".next",
+  "coverage",
+  "__pycache__",
+  ".cache"
+]);
 function normalise2(path) {
   return String(path).replace(/\\/g, "/");
 }
@@ -1953,7 +2120,12 @@ function combine(blocks) {
   if (shown === void 0) return null;
   const passed = blocks.reduce((sum, block) => sum + block.passed, 0);
   const failed = blocks.reduce((sum, block) => sum + block.failed, 0);
-  return tests(clean(shown.line), passed, failed);
+  const result = tests(clean(shown.line), passed, failed);
+  const final = blocks.at(-1);
+  if (blocks.length > 1 && final !== void 0) {
+    result.sequence = { blocks: blocks.length, last: tests(clean(final.line), final.passed, final.failed) };
+  }
+  return result;
 }
 function counted(match) {
   return { line: match[0], passed: count(match[0], "passed"), failed: count(match[0], "failed") };
@@ -1962,7 +2134,13 @@ function verdictLine(lines, pattern, isFailure) {
   const found = all(lines, pattern);
   const failure = found.findLast(isFailure);
   const shown = failure ?? found.at(-1);
-  return shown === void 0 ? null : plain(failure ? "failed" : "passed", shown[0]);
+  if (shown === void 0) return null;
+  const result = plain(failure ? "failed" : "passed", shown[0]);
+  const final = found.at(-1);
+  if (found.length > 1 && final !== void 0) {
+    result.sequence = { blocks: found.length, last: plain(isFailure(final) ? "failed" : "passed", final[0]) };
+  }
+  return result;
 }
 function plain(status, summary, basis = "summary") {
   return { status, basis, summary: clean(summary), counts: null };
@@ -2165,6 +2343,16 @@ function genericFailure(lines) {
 }
 
 // src/evidence/outcome.ts
+var EARLIER_ATTEMPT_FAILED = "an earlier attempt in the same command failed; judged by the last attempt";
+function lastAttempt(invocation, reading) {
+  const { result } = reading;
+  if (invocation.attempts < 2 || result === null || result.status !== "failed") return reading;
+  const { sequence } = result;
+  if (sequence === void 0) return { ...reading, unreadableRetry: true };
+  if (sequence.last.status === "failed") return { ...reading, result: sequence.last };
+  if (sequence.blocks > invocation.attempts) return { ...reading, unreadableRetry: true };
+  return { ...reading, result: sequence.last, note: EARLIER_ATTEMPT_FAILED };
+}
 function isWrapper(invocation) {
   return invocation.runner === "script" || invocation.runner === "make";
 }
@@ -2186,14 +2374,33 @@ function readOutput(invocation, lines) {
   const result = recognised.find((reading) => reading.result.status === "failed")?.result ?? recognised.find((reading) => reading.result.status === "passed")?.result ?? recognised[0]?.result ?? genericFailure(lines);
   return [{ kinds: invocation.kinds, result }];
 }
+function printedStatus(invocation, lines) {
+  const marker = invocation.exitMarker;
+  if (marker === null || marker === void 0) return null;
+  const printed = lines.map((line) => line.trim()).filter((line) => line !== "");
+  if (marker.type === "words") {
+    const line = printed.findLast((text) => text === marker.pass || text === marker.fail);
+    return line === void 0 ? null : line === marker.pass ? 0 : 1;
+  }
+  const pattern = new RegExp(marker.line);
+  const match = marker.bare ? pattern.exec(printed.at(-1) ?? "") : printed.map((text) => pattern.exec(text)).findLast((found) => found !== null);
+  return match === null || match === void 0 ? null : Number(match[1]);
+}
 function decideWithoutSummary(run3, invocation, lines, invocationCount) {
+  const printed = invocation.attempts > 1 ? null : printedStatus(invocation, lines);
+  if (printed === 0) return { status: "passed", basis: "exit-code", summary: "exit status 0, printed by the command" };
+  if (printed !== null) {
+    if (printed >= 126) return { status: "unknown", reason: "run-did-not-complete" };
+    if (invocation.exitMarker?.sole !== true) return { status: "unknown", reason: "ambiguous-exit" };
+    return { status: "failed", basis: "exit-code", summary: `exit status ${printed}, printed by the command` };
+  }
   if (invocation.outputRedirected) return { status: "unknown", reason: "output-redirected" };
   if (run3.persisted) return { status: "unknown", reason: "output-truncated" };
   if (invocation.masks.length > 0) {
     const text = lines.join("\n").trim();
     const hasOutput = text !== "" && text !== "(Bash completed with no output)";
-    const printed = lines.at(-1) === "" ? lines.length - 1 : lines.length;
-    const whole = invocation.lineLimit !== null && printed < invocation.lineLimit;
+    const printed2 = lines.at(-1) === "" ? lines.length - 1 : lines.length;
+    const whole = invocation.lineLimit !== null && printed2 < invocation.lineLimit;
     const cut = !whole && invocation.filters.some((filter) => filter !== "other");
     return { status: "unknown", reason: hasOutput && cut ? "output-truncated" : "status-masked" };
   }
@@ -2214,17 +2421,21 @@ function assessRun(run3) {
     `harness flag hiddenRunFailure=${run3.harnessFailureFlag} (undocumented; inferred to mean a failure the exit status hid)`
   ] : [];
   const assessments = [];
-  const read = invocations.map((invocation) => ({ invocation, readings: readOutput(invocation, lines) }));
+  const read = invocations.map((invocation) => ({
+    invocation,
+    readings: readOutput(invocation, lines).map((reading) => lastAttempt(invocation, reading))
+  }));
   const failureRead = read.some(({ readings }) => readings.some(({ result }) => result?.status === "failed"));
   for (const { invocation, readings } of read) {
-    const failedAnyway = !failureRead && (invocation.masks.length === 0 && exitedNonZero(run3) || isWrapper(invocation) && genericFailure(lines) !== null);
-    for (const { kinds, result } of readings) {
+    const printed = printedStatus(invocation, lines);
+    const failedAnyway = !failureRead && (invocation.masks.length === 0 && exitedNonZero(run3) || printed !== null && printed !== 0 || isWrapper(invocation) && genericFailure(lines) !== null);
+    for (const { kinds, result, unreadableRetry, note } of readings) {
       const shared = {
         runner: invocation.runner,
         kinds: [...kinds],
         masks: [...invocation.masks],
         filters: [...invocation.filters],
-        notes: [...notes]
+        notes: note === void 0 ? [...notes] : [...notes, note]
       };
       const unknown = (reason, summary = null) => ({
         ...shared,
@@ -2236,6 +2447,8 @@ function assessRun(run3) {
       });
       if (run3.background) {
         assessments.push(unknown("run-in-background"));
+      } else if (unreadableRetry) {
+        assessments.push(unknown("ambiguous-exit", result?.summary ?? null));
       } else if (result?.status === "empty") {
         assessments.push({ ...unknown("no-tests-ran", result.summary), counts: result.counts });
       } else if (result?.status === "passed" && failedAnyway) {
@@ -2308,6 +2521,14 @@ function explain(reason, kind, run3, unrecognised) {
       return "The command failed, and the log does not say which part of it failed.";
     case "no-tests-ran":
       return `The last ${label} run reported no tests.`;
+    case "narrower-run":
+      return `The last ${label} run passed, but it was narrower than the claim; no run covering the whole claim passed.`;
+    case "edits-after-failed-run":
+      return `The last readable ${label} run failed, but relevant edits followed it and no later run can be read.`;
+    case "working-tree-changed":
+      return `The last ${label} run passed; a later command (git, or a fixer run on the whole tree) changed the working tree, and the log does not say which files.`;
+    case "unrecognised-later-run":
+      return `The last recognised ${label} run predates later edits, but a later command that sayswho does not recognise printed a ${KIND_WORD[kind]} result.`;
   }
 }
 function collectRuns(runEvents) {
@@ -2324,16 +2545,33 @@ function collectEdits(session) {
     seen.add(key);
     edits.push({ ...edit2, relevant: isRelevantEdit(edit2.path, session.meta.cwd) });
   };
-  for (const event of session.events) {
-    if (event.kind === "edit") add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
-  }
+  const shell = [];
+  const runSeqs = [];
   for (const event of session.events) {
     if (event.kind !== "run") continue;
+    runSeqs.push(event.seq);
     for (const written of analyzeCommand(event.command).writes) {
       const path = event.cwd === null ? written : resolve3(event.cwd, written);
-      add({ seq: event.seq, timestamp: event.timestamp, path, source: "shell" });
+      shell.push({ seq: event.seq, timestamp: event.timestamp, path, source: "shell" });
     }
   }
+  const ownWriteBefore = (path, seq) => {
+    let latest = null;
+    for (const event of session.events) {
+      if (event.kind === "edit" && event.source !== "external" && event.path === path && event.seq < seq) latest = Math.max(latest ?? -1, event.seq);
+    }
+    for (const edit2 of shell) if (edit2.path === path && edit2.seq < seq) latest = Math.max(latest ?? -1, edit2.seq);
+    return latest;
+  };
+  for (const event of session.events) {
+    if (event.kind !== "edit") continue;
+    if (event.source === "external") {
+      const own = ownWriteBefore(event.path, event.seq);
+      if (own !== null && !runSeqs.some((seq) => seq > own && seq < event.seq)) continue;
+    }
+    add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
+  }
+  for (const edit2 of shell) add(edit2);
   return edits.sort((a, b) => a.seq - b.seq);
 }
 function claimedCount(sentence) {
@@ -2356,10 +2594,33 @@ function scopeNotes(kind, sentence, run3, matching, relevantEdits) {
   }
   return notes;
 }
+function isNarrowed2(run3) {
+  const own = (analyzeCommand(run3.command).invocations ?? []).filter((invocation) => invocation.runner === run3.runner);
+  return own.length > 0 && own.every((invocation) => invocation.narrowed === true);
+}
+function subsetNote(kind, sentence, run3, matching) {
+  if (kind !== "tests") return null;
+  const claimed = claimedCount(sentence);
+  const passed = run3.counts?.passed ?? null;
+  if (claimed !== null && passed !== null && passed < claimed) {
+    return `this run passed ${passed} tests, fewer than the ${claimed} the claim names`;
+  }
+  if (!isNarrowed2(run3)) return null;
+  const broader = matching.findLast((earlier) => earlier.seq < run3.seq && earlier.status !== "unknown" && !isNarrowed2(earlier));
+  return broader?.status === "failed" ? `this run was narrowed to part of the suite after a broader ${runnerLabel(broader)} run failed` : null;
+}
 function unknownReason(run3) {
   return run3.unknownReason ?? "status-masked";
 }
-function decide(kind, sentence, message, runs, edits, denied) {
+function printsResult(kind, run3) {
+  const program = programOf(run3.command);
+  if (program === null || NEVER_A_RUNNER.has(program)) return false;
+  const lines = outputLines(run3.output);
+  return PARSERS.some(
+    ({ runner, parse: parse3 }) => RUNNERS.some((spec) => spec.id === runner && spec.kinds.includes(kind)) && parse3(lines, { filters: [], delegated: true }) !== null
+  );
+}
+function decide(kind, sentence, message, runs, edits, denied, unmatched, root) {
   const matching = runs.filter((run3) => run3.seq < message.seq && run3.kinds.includes(kind));
   const relevantEdits = edits.filter((edit2) => edit2.relevant && edit2.seq < message.seq);
   const after = (run3) => relevantEdits.filter((edit2) => edit2.seq > run3.seq);
@@ -2372,18 +2633,31 @@ function decide(kind, sentence, message, runs, edits, denied) {
   }
   const conclusive = matching.findLast((run3) => run3.status !== "unknown");
   if (conclusive?.status === "failed" && conclusive === last2) {
-    return { verdict: "CONTRADICTED", reason: "last-run-failed", run: conclusive, editsAfter: after(conclusive) };
+    const later = after(conclusive);
+    if (later.length > 0) return { verdict: "UNPROVEN", reason: "edits-after-failed-run", run: conclusive, editsAfter: later };
+    return { verdict: "CONTRADICTED", reason: "last-run-failed", run: conclusive, editsAfter: [] };
   }
   if (conclusive?.status === "passed") {
     const later = after(conclusive);
     if (later.length === 0) {
       const notes = scopeNotes(kind, sentence, conclusive, matching, relevantEdits);
+      const subset = subsetNote(kind, sentence, conclusive, matching);
+      if (subset !== null) {
+        const narrow = { ...conclusive, notes: [...conclusive.notes, subset, ...notes] };
+        return { verdict: "UNPROVEN", reason: "narrower-run", run: narrow, editsAfter: [] };
+      }
       const run3 = notes.length === 0 ? conclusive : { ...conclusive, notes: [...conclusive.notes, ...notes] };
       return { verdict: "PROVEN", reason: "passing-run-after-last-edit", run: run3, editsAfter: [] };
     }
     const lastEditSeq = later[later.length - 1]?.seq ?? conclusive.seq;
-    if (last2.status === "unknown" && last2.seq > lastEditSeq) {
+    if (last2.status === "unknown" && last2.seq >= lastEditSeq) {
       return { verdict: "UNPROVEN", reason: unknownReason(last2), run: last2, editsAfter: [] };
+    }
+    if (unmatched.some((run3) => run3.seq >= lastEditSeq && run3.seq < message.seq && printsResult(kind, run3))) {
+      return { verdict: "UNPROVEN", reason: "unrecognised-later-run", run: conclusive, editsAfter: later };
+    }
+    if (root !== null && later.every((edit2) => edit2.path === root)) {
+      return { verdict: "UNPROVEN", reason: "working-tree-changed", run: conclusive, editsAfter: later };
     }
     return { verdict: "STALE", reason: "edits-after-passing-run", run: conclusive, editsAfter: later };
   }
@@ -2404,11 +2678,12 @@ function judgeSession(session) {
   const matchedSeqs = new Set(runs.map((run3) => run3.seq));
   const unmatched = runEvents.filter((run3) => !matchedSeqs.has(run3.seq));
   const edits = collectEdits(session);
+  const root = session.meta.cwd === null ? null : resolve3(session.meta.cwd);
   const totals = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
   const claims = [];
   for (const message of messages) {
     extractClaims(message.text).forEach((match, index) => {
-      const decision = decide(match.kind, match.sentence, message, runs, edits, denied);
+      const decision = decide(match.kind, match.sentence, message, runs, edits, denied, unmatched, root);
       const unrecognised = decision.reason === "no-matching-run" ? unrecognisedProgram(match.kind, unmatched, message.seq) : null;
       totals[decision.verdict] += 1;
       claims.push({
@@ -2430,8 +2705,12 @@ function judgeSession(session) {
 }
 
 // src/pipeline.ts
+var LOCAL_SCRIPT = /^(?:\w+=\S*\s+)*(?:(?:bash|sh|zsh)\s+)?(?:\.\/[\w.@+-]+|[\w.@+-]+(?:\/[\w.@+-]+)+)(?:\s|$)|^just\s/;
+function keepOutput(command) {
+  return isRunnerCommand(command) || LOCAL_SCRIPT.test(command.trim());
+}
 async function analyzeFile(path, harness) {
-  const session = harness === "generic" ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput: isRunnerCommand });
+  const session = harness === "generic" ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput });
   return judgeSession(session);
 }
 
@@ -2579,7 +2858,11 @@ var REASON_PHRASES = {
   "output-truncated": "output cut by a filter (tail, head, grep) before any result line",
   "status-masked": "exit status hidden (pipe, ||, ;) and no summary in the output",
   "ambiguous-exit": "the command failed and the log does not say which part of it failed",
-  "no-tests-ran": "the run reported no tests"
+  "no-tests-ran": "the run reported no tests",
+  "narrower-run": "the passing run covered less than the claim",
+  "edits-after-failed-run": "the last run failed, edits followed, and no later run can be read",
+  "working-tree-changed": "git or a fixer changed the working tree after the passing run",
+  "unrecognised-later-run": "a later command sayswho does not know printed a result"
 };
 var MASK_WORDS = {
   pipe: "pipe",
