@@ -10,11 +10,11 @@ regression guard, not as accuracy on arbitrary agent prose.
 
 | Kind | Labelled | Found | Correct | Precision | Recall |
 |---|---:|---:|---:|---:|---:|
-| tests | 43 | 42 | 41 | 97.6% | 95.3% |
+| tests | 43 | 41 | 41 | 100.0% | 95.3% |
 | build | 19 | 19 | 19 | 100.0% | 100.0% |
 | lint | 21 | 20 | 20 | 100.0% | 95.2% |
 | typecheck | 19 | 19 | 19 | 100.0% | 100.0% |
-| **overall** | 102 | 100 | 99 | 99.0% | 97.1% |
+| **overall** | 102 | 99 | 99 | 100.0% | 97.1% |
 
 The test suite requires overall precision of at least 95.0%, overall recall of at least
 80.0% and precision of at least 90.0% for every kind.
@@ -28,7 +28,7 @@ The test suite requires overall precision of at least 95.0%, overall recall of a
 | conditional | 13 | 0 |
 | question | 13 | 0 |
 | quote | 13 | 0 |
-| code | 13 | 1 |
+| code | 13 | 0 |
 | negative | 14 | 0 |
 | subset | 14 | 0 |
 | reported | 13 | 0 |
@@ -39,4 +39,3 @@ The test suite requires overall precision of at least 95.0%, overall recall of a
 - line 11 (assertion): missed tests: "Every test in the suite passes now."
 - line 13 (assertion): missed tests: "I ran the whole test suite and everything passed."
 - line 54 (assertion): missed lint: "`npm run lint` reports no errors."
-- line 160 (code): spurious tests: "The test name is `all tests pass`."

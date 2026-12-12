@@ -28,6 +28,7 @@ claim, and "Tests, lint and typecheck all pass." is three.
 | Questions | "Do all tests pass on your machine?" | |
 | Quotes | `The commit message reads "all tests pass".` | Reported speech. Blockquotes are skipped too. |
 | Code | Fenced blocks, indented code, table rows, HTML comments | Sample output is not the agent speaking. |
+| Names in code | ``The test is named `all tests pass`.`` | The words sit wholly inside one inline code span, so they are a name. `` `npm test` passes `` is still a claim. |
 | Negative or partial statements | "All tests pass except the two snapshot tests." · "10 of 12 tests pass." | |
 | Subset claims | "The new tests pass." · "The tests in cart.test.ts pass." | A claim about some tests is not a claim about the suite. |
 | Reported or past state | "You said the tests pass." · "The tests were passing before my change." | |

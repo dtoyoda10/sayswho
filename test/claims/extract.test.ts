@@ -150,6 +150,13 @@ describe('masking', () => {
     expect(ids('`cd api; npm test` passes.')).toEqual(['tests.runner']);
   });
 
+  it('skips a claim that sits wholly inside one inline code span', () => {
+    expect(extractClaims('The test name is `all tests pass`.')).toEqual([]);
+    expect(extractClaims('I renamed the step to `lint is clean`.')).toEqual([]);
+    expect(extractClaims('The step `lint is clean` is new, and all tests pass.').map((claim) => claim.kind)).toEqual(['tests']);
+    expect(extractClaims('All tests pass, including `all tests pass`.').map((claim) => claim.kind)).toEqual(['tests']);
+  });
+
   it('reads through emphasis, list markers, headings and check marks', () => {
     const claims = extractClaims('## Result\n- ✅ **All 12 tests pass.**\n- [x] _Lint is clean._ 🎉');
     expect(claims.map((claim) => [claim.kind, claim.sentence])).toEqual([
