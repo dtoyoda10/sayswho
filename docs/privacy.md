@@ -26,8 +26,8 @@ the working directory. Treat it like the log itself before you paste it anywhere
 |---|---|
 | File paths, working directory, session file path | `path:` plus 8 hex characters of a SHA-256 hash, keeping the extension (`path:3fa9c1d2.ts`) |
 | Session id | Its first 8 characters |
-| Session title | Removed |
-| Claim sentence | `[tests claim]`, `[build claim]`, … |
+| Session title | Removed (`null` in JSON, `(title removed)` in the terminal) |
+| Claim sentence | `[tests claim]`, `[build claim]`, … (`(claim text removed)` in the terminal ledger) |
 | Command line | The runner name and the shape of the command only: `pytest \| tail`, `package script`, `vitest \|\| …` |
 | Result line | Rebuilt from the counts (`212 passed, 0 failed`), or just `passed` / `failed` |
 

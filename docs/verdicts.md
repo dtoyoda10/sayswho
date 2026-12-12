@@ -17,8 +17,10 @@ For each closing message of a turn, sayswho takes every [claim](claims.md) in it
 
 - **Matching runs**: shell commands recognised as a [runner](runners.md) of the claimed kind (tests, build, lint,
   typecheck). Each run is `passed`, `failed` or `unknown`.
-- **Relevant edits**: file changes made by the edit tools, by shell commands that write files (`sed -i`,
-  redirects, `tee`) and changes the harness noticed from outside. A shell write whose target starts with a
+- **Relevant edits**: file changes made by the edit tools, by shell commands that change files (`sed -i`,
+  redirects, `tee`, `mv`, `rm`, `cp`, `git stash`, `git checkout`, `git reset --hard` and similar, formatters
+  and linters run with a fix flag, package installs) and changes the harness noticed from outside. A command
+  that names no file, such as `git stash pop`, counts as an edit to the working directory. A shell write whose target starts with a
   variable or command substitution (`> "$OUT/report.json"`) is not counted, because the log does not say
   where it went.
 
@@ -48,15 +50,20 @@ filter's.
 
 | Reason code | Explanation shown |
 |---|---|
-| `no-matching-run` | No test/build/lint/typecheck command ran before this message. |
-| `run-denied` | A command was requested but denied, so it never ran. |
-| `run-in-background` | The last run went to the background; its result is not in the log. |
-| `run-did-not-complete` | The last run did not complete. |
-| `output-redirected` | The last run sent its output to a file; nothing to read in the log. |
-| `output-truncated` | The last run was cut by a filter before any result line. |
-| `status-masked` | The last run has no readable result: exit status hidden and no summary printed. |
-| `ambiguous-exit` | The command failed, but it ran several tools and the log does not say which one. |
-| `no-tests-ran` | The last run reported no tests. |
+| `no-matching-run` | No recognised `<kind>` command ran before this message. When a command that looks like one did run, the sentence names its program and points to [runners.md](runners.md). |
+| `run-denied` | A `<kind>` command was requested but denied, so it never ran. |
+| `run-in-background` | The last `<runner>` run went to the background; its result is not in the log. |
+| `run-did-not-complete` | The last `<runner>` run did not complete. |
+| `output-redirected` | The last `<runner>` run sent its output to a file; nothing to read in the log. |
+| `output-truncated` | The last `<runner>` run was cut by a filter before any result line. |
+| `status-masked` | The last `<runner>` run has no readable result: exit status hidden and no summary printed. |
+| `ambiguous-exit` | The command failed, and the log does not say which part of it failed. |
+| `no-tests-ran` | The last `<runner>` run reported no tests. |
+
+`<kind>` is `test`, `build`, `lint` or `typecheck`; `<runner>` is the runner's name as listed in
+[runners.md](runners.md), for example `vitest` or `package script`. The other three reasons read: "The last
+`<runner>` run passed and no relevant edit followed it." (`PROVEN`), "The last passing run predates later
+edits." (`STALE`) and "The last `<runner>` run before this message failed." (`CONTRADICTED`).
 
 Exit status is hidden by a pipe without `set -o pipefail`, by `|| fallback`, by `; next-command` and by `&`.
 `&&` hides nothing.
@@ -67,7 +74,8 @@ An edit does not make a claim stale when the file is documentation or scratch:
 
 - extensions `.md .mdx .markdown .txt .rst .adoc .log .out .png .jpg .jpeg .gif .svg .pdf`;
 - files named `LICENSE`, `CHANGELOG`, `README`, `NOTICE`, `AUTHORS`, `.gitignore` (any extension, any case);
-- paths under `/tmp/`, `/var/tmp/`, `/private/tmp/`, `/dev/`;
+- paths under `/tmp/`, `/var/tmp/`, `/private/tmp/`, `/dev/`, unless the session's working directory is itself
+  under one of them;
 - paths with a `.claude`, `.git`, `node_modules`, `docs` or `doc` segment.
 
 Every other edit is relevant to every kind of claim.
@@ -81,6 +89,12 @@ Every other edit is relevant to every kind of claim.
 - **Only the main session is read.** Runs made by subagents, background-task results and output the harness
   saved to a separate file are not seen; claims that rest on them come out `UNPROVEN`. See
   [log-format.md](log-format.md).
-- **Relevance is by path only.** sayswho does not know which files a test covers.
+- **A count that disagrees is a note, not a verdict.** When the claim names a number of tests and the run shows
+  another, or the run deselected tests, or an earlier failing run used a different command, the claim stays
+  `PROVEN` and the run carries a note saying so.
+- **A retry inside one command reads as failed.** Every summary block in the output is read; in
+  `npm test || npm test` a failing first attempt outweighs a passing second one.
+- **Relevance is by path only.** sayswho does not know which files a test covers. A file under a `docs` folder
+  never makes a claim stale, even when it is source code.
 - **`UNPROVEN` is common and often benign.** It means the log holds no readable passing result, which is what
   `npm test 2>&1 | tail -5` produces when the summary line falls outside the tail.

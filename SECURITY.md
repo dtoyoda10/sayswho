@@ -22,7 +22,8 @@ its tools printed. Reports of particular interest:
 - a log or `--input` document that makes sayswho write anywhere other than the `--out` file, or read outside
   the files it was pointed at;
 - HTML or Markdown output in which log content is not escaped (the HTML report is meant to be safe to open
-  even when the session contained hostile text);
+  even when the session contained hostile text), or terminal output that passes a control character from the
+  log through to the terminal;
 - `--redact` output that still contains a path, command argument, claim sentence or title;
 - any network access;
 - a log that makes sayswho hang or exhaust memory.

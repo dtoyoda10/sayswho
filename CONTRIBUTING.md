@@ -20,15 +20,20 @@ Pull requests that add real log content will be asked to replace it.
 Requirements: Node.js 22.12 or later for the development toolchain (the published tool itself runs on Node 20+).
 
 ```sh
+git clone https://github.com/dtoyoda10/sayswho.git
+cd sayswho
 npm ci
 npm run lint
 npm run typecheck
-npm test
-npm run bundle          # rebuilds dist/
-node dist/cli.js demo
+npm test                # vitest, offline, a few seconds
+npm run bundle          # rebuilds dist/ from src/
+npm run check:dist      # fails when the committed dist/ differs from a fresh build
+npm run check:pack      # packs the tarball, installs it offline and runs `sayswho demo`
+node dist/cli.js demo   # the four bundled sessions, then the report card
 ```
 
-The suite is offline and deterministic. It pins the time zone to UTC.
+The suite is offline and deterministic. It pins the time zone to UTC. The end-to-end tests in `test/e2e/` run
+`dist/cli.js`, so rebuild with `npm run bundle` before `npm test` when you have changed `src/`.
 
 `dist/` is committed on purpose: `npx github:dtoyoda10/sayswho` installs the repository as it is, with no build
 step and no dependencies on the user's machine. When you change `src/`, run `npm run bundle` and commit the
@@ -65,7 +70,8 @@ The claim corpus (`fixtures/corpus/claims.jsonl`) is labelled independently of t
 ## Pull requests
 
 - Keep a pull request to one change, with tests.
-- Run `npm run lint && npm run typecheck && npm test` before pushing.
+- Run `npm run lint && npm run typecheck && npm run check:dist && npm test` before pushing. CI runs the same
+  gates on Node 22 and 24, and runs the committed `dist/` on Node 20, 22 and 24 on Linux and macOS.
 - Add a line to `CHANGELOG.md` under "Unreleased" for anything a user would notice.
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix: …`, `feat: …`).
 
