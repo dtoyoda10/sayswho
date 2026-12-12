@@ -1684,6 +1684,14 @@ var MAX_SENTENCE_LENGTH = 300;
 function collapse(text) {
   return text.replace(/\s+/g, " ").trim();
 }
+var INLINE_CODE = /`([^`]+)`/g;
+function quotedInCode(sentence) {
+  const spans = [...sentence.matchAll(INLINE_CODE)].map((match) => match[1]);
+  if (spans.length === 0) return /* @__PURE__ */ new Set();
+  const outside = new Set(matchPatterns(collapse(sentence.replace(INLINE_CODE, " code "))).map((hit) => hit.kind));
+  const inside = spans.flatMap((span2) => matchPatterns(collapse(span2))).map((hit) => hit.kind);
+  return new Set(inside.filter((kind) => !outside.has(kind)));
+}
 function extractClaims(text) {
   const masked = maskNonAssertions(text);
   const claims = [];
@@ -1692,7 +1700,8 @@ function extractClaims(text) {
     const probe = collapse(masked.slice(start, end).replaceAll("`", " ").replaceAll("\u2019", "'"));
     if (rejectsSentence(probe)) continue;
     const subsetOfTests = rejectsTestsClaim(probe);
-    const hits = matchPatterns(probe).filter((hit) => hit.kind !== "tests" || !subsetOfTests);
+    const quoted = quotedInCode(masked.slice(start, end).replaceAll("\u2019", "'"));
+    const hits = matchPatterns(probe).filter((hit) => !quoted.has(hit.kind) && (hit.kind !== "tests" || !subsetOfTests));
     if (hits.length === 0) continue;
     const sentence = collapse(text.slice(start, end).replace(EMPHASIS_MARKS, ""));
     for (const hit of hits) {
