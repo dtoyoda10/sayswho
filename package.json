@@ -1,0 +1,68 @@
+{
+  "name": "sayswho",
+  "version": "0.1.0",
+  "description": "Your agent says the tests pass. Says who? Checks every \"tests pass\", \"build succeeds\" and \"lint is clean\" in your Claude Code session logs against what was actually run, and when.",
+  "keywords": [
+    "claude-code",
+    "ai-agents",
+    "coding-agent",
+    "verification",
+    "evidence",
+    "transcripts",
+    "session-logs",
+    "audit",
+    "testing",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "Daichi Toyoda",
+  "homepage": "https://github.com/dtoyoda10/sayswho#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dtoyoda10/sayswho.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dtoyoda10/sayswho/issues"
+  },
+  "type": "module",
+  "bin": {
+    "sayswho": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "fixtures/demo",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "bundle": "node scripts/build.mjs",
+    "check:dist": "node scripts/check-dist.mjs",
+    "check:pack": "node scripts/check-pack.mjs",
+    "corpus:update": "vitest run test/corpus --update",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "eslint": "10.17.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vitest": "5.1.2"
+  }
+}
