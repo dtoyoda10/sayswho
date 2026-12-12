@@ -6,6 +6,8 @@ export interface ParsedResult {
   basis: StatusBasis;
   summary: string;
   counts: RunCounts | null;
+  /** When the output holds several result blocks: how many, and what the last one alone says. */
+  sequence?: { blocks: number; last: ParsedResult };
 }
 
 export interface ParseContext {
@@ -85,7 +87,12 @@ function combine(blocks: readonly Block[]): ParsedResult | null {
   if (shown === undefined) return null;
   const passed = blocks.reduce((sum, block) => sum + block.passed, 0);
   const failed = blocks.reduce((sum, block) => sum + block.failed, 0);
-  return tests(clean(shown.line), passed, failed);
+  const result = tests(clean(shown.line), passed, failed);
+  const final = blocks.at(-1);
+  if (blocks.length > 1 && final !== undefined) {
+    result.sequence = { blocks: blocks.length, last: tests(clean(final.line), final.passed, final.failed) };
+  }
+  return result;
 }
 
 function counted(match: RegExpExecArray): Block {
@@ -101,7 +108,13 @@ function verdictLine(
   const found = all(lines, pattern);
   const failure = found.findLast(isFailure);
   const shown = failure ?? found.at(-1);
-  return shown === undefined ? null : plain(failure ? 'failed' : 'passed', shown[0]);
+  if (shown === undefined) return null;
+  const result = plain(failure ? 'failed' : 'passed', shown[0]);
+  const final = found.at(-1);
+  if (found.length > 1 && final !== undefined) {
+    result.sequence = { blocks: found.length, last: plain(isFailure(final) ? 'failed' : 'passed', final[0]) };
+  }
+  return result;
 }
 
 function plain(status: 'passed' | 'failed', summary: string, basis: StatusBasis = 'summary'): ParsedResult {

@@ -171,6 +171,10 @@ export function demoCard(): ReportCard {
       'status-masked': 2,
       'ambiguous-exit': 0,
       'no-tests-ran': 0,
+      'narrower-run': 0,
+      'edits-after-failed-run': 0,
+      'working-tree-changed': 0,
+      'unrecognised-later-run': 0,
     },
     sessions: [
       { id: 'd4a1b2c3-0000-4000-8000-000000000004', title: 'Tighten types in cart module', startedAt: '2026-12-12T09:40:00.000Z', totals: { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 2 } },

@@ -169,11 +169,35 @@ describe('decision table', () => {
   });
 
   test('row 3: the last matching run failed', () => {
+    const claim = onlyClaim([run(1, [passed()]), edit(2, SRC), run(3, [failed()]), message(5, 'tests')]);
+    expect(claim).toMatchObject({ verdict: 'CONTRADICTED', reason: 'last-run-failed', editsAfter: [] });
+    expect(claim.run?.seq).toBe(3);
+    expect(claim.explanation).toBe('The last vitest run before this message failed.');
+  });
+
+  test('row 3: a failed run that a relevant edit followed is not the last word, so nothing is contradicted', () => {
     const claim = onlyClaim([run(1, [passed()]), run(3, [failed()]), edit(4, SRC), message(5, 'tests')]);
-    expect(claim).toMatchObject({ verdict: 'CONTRADICTED', reason: 'last-run-failed' });
+    expect(claim).toMatchObject({ verdict: 'UNPROVEN', reason: 'edits-after-failed-run' });
     expect(claim.run?.seq).toBe(3);
     expect(claim.editsAfter.map((item) => item.seq)).toEqual([4]);
-    expect(claim.explanation).toBe('The last vitest run before this message failed.');
+    expect(claim.explanation).toBe('The last readable vitest run failed, but relevant edits followed it and no later run can be read.');
+  });
+
+  test('row 5: an unreadable run in the same command as the last edit carries the claim, not the older pass', () => {
+    const claim = onlyClaim([run(1, [passed()]), edit(3, SRC, 'shell'), run(3, [unknown('output-truncated')]), message(5, 'tests')]);
+    expect(claim).toMatchObject({ verdict: 'UNPROVEN', reason: 'output-truncated' });
+  });
+
+  test('a harness notice for a file the previous command wrote is that write, not a later edit', () => {
+    const claim = onlyClaim([edit(2, SRC, 'shell'), run(2, [passed()]), edit(3, SRC, 'external'), message(5, 'tests')]);
+    expect(claim).toMatchObject({ verdict: 'PROVEN' });
+    const outside = onlyClaim([edit(1, SRC, 'shell'), run(2, [passed()]), edit(3, SRC, 'external'), message(5, 'tests')]);
+    expect(outside).toMatchObject({ verdict: 'STALE' });
+  });
+
+  test('a change to the working tree as a whole (git checkout, git pull) after a pass is unproven, not stale', () => {
+    const claim = onlyClaim([run(2, [passed()]), edit(3, '/home/dev/acme-api', 'shell'), message(5, 'tests')]);
+    expect(claim).toMatchObject({ verdict: 'UNPROVEN', reason: 'working-tree-changed' });
   });
 
   test('row 4: a passing run with no relevant edit after it', () => {
@@ -361,11 +385,19 @@ describe('report assembly', () => {
       return claim.run?.notes ?? [];
     };
 
-    test('the claim names a count the run does not show', () => {
+    test('the claim names more tests than the run passed: UNPROVEN, not PROVEN', () => {
       scripted.sentences.set('tests', 'All 212 tests pass.');
       const narrow = run(2, [passed({ summary: 'Tests  2 passed (2)', counts: { passed: 2, failed: 0 }, notes: ['kept'] })]);
       const report = judgeSession(session([narrow, message(5, 'tests')]));
-      expect(report.claims[0]?.run?.notes).toEqual(['kept', 'the claim names 212 tests; this run shows 2 passed']);
+      expect(report.claims[0]).toMatchObject({ verdict: 'UNPROVEN', reason: 'narrower-run' });
+      expect(report.claims[0]?.explanation).toBe(
+        'The last vitest run passed, but it was narrower than the claim; no run covering the whole claim passed.',
+      );
+      expect(report.claims[0]?.run?.notes).toEqual([
+        'kept',
+        'this run passed 2 tests, fewer than the 212 the claim names',
+        'the claim names 212 tests; this run shows 2 passed',
+      ]);
       expect(report.runs[0]?.notes).toEqual(['kept']);
     });
 

@@ -6,6 +6,7 @@ import type {
   RunnerId,
   RunnerInvocation,
 } from '../types.js';
+import { posix } from 'node:path';
 import { kindsForName, runnerKinds } from './registry.js';
 
 type Operator = '&&' | '||' | ';' | '&' | '|' | ')' | '';
@@ -316,6 +317,19 @@ function dropOptions(words: string[], from: number, valueOptions: readonly strin
 }
 
 /** Drops assignments and wrappers so the first word is the program that really runs. */
+/** Where `-m` sits in `python -B -X dev -m unittest`: interpreter options may come before it. Null when there is none. */
+function moduleFlagAt(words: readonly string[]): number | null {
+  let at = 1;
+  while (at < words.length) {
+    const word = words[at] as string;
+    if (word === '-m') return at;
+    if (word === '-X' || word === '-W') at += 2;
+    else if (/^-[BIEsSuOqbdv]+$/.test(word)) at += 1;
+    else return null;
+  }
+  return null;
+}
+
 function normalise(input: string[]): string[] {
   let words = input;
   for (let pass = 0; pass < 12; pass++) {
@@ -334,8 +348,8 @@ function normalise(input: string[]): string[] {
       words = words.slice(dropOptions(words, 1, valueOptions) + (program === 'timeout' ? 1 : 0));
     } else if (second !== undefined && SUBCOMMAND_WRAPPERS.get(program)?.has(second)) {
       words = words.slice(dropOptions(words, 2));
-    } else if (/^(python[\d.]*|py)$/.test(program) && second === '-m') {
-      words = words.slice(2);
+    } else if (/^(python[\d.]*|py)$/.test(program) && moduleFlagAt(words) !== null) {
+      words = words.slice((moduleFlagAt(words) as number) + 1);
     } else {
       return [program, ...words.slice(1)];
     }
@@ -570,7 +584,26 @@ interface Shape {
   lineLimit: number | null;
 }
 
-export type ShapedInvocation = RunnerInvocation & Pick<Shape, 'lineLimit'>;
+export type ShapedInvocation = RunnerInvocation &
+  Pick<Shape, 'lineLimit'> & {
+    /**
+     * How many times the command can run this same invocation (`npm test || npm test`: 2; inside a retry loop:
+     * Infinity); 1 when it runs once. Different directories or loop items are different suites, not attempts.
+     */
+    attempts: number;
+    /** The invocation names a file, a path or a name filter: it runs part of the suite. */
+    narrowed: boolean;
+    /** What the command prints about this invocation's own exit status (`; echo $?`, `&& echo OK || echo FAIL`). */
+    exitMarker: ExitMarker | null;
+  };
+
+export type ExitMarker = (
+  | { type: 'status'; /** Regex source for the printed line; group 1 is the status. */ line: string; bare: boolean }
+  | { type: 'words'; pass: string; fail: string }
+) & {
+  /** False when the status also covers commands chained before the runner (`cd app && npm test; echo $?`). */
+  sole: boolean;
+};
 
 export interface ShapedAnalysis extends CommandAnalysis {
   invocations: ShapedInvocation[];
@@ -780,19 +813,162 @@ function isResolvable(path: string): boolean {
   return !path.startsWith('$');
 }
 
+const DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'popd']);
+const LOOP_WORDS = new Set(['for', 'while', 'until']);
+
+function changesDirectory(command: SimpleCommand): boolean {
+  return DIRECTORY_CHANGES.has(normalise(command.words)[0] ?? '');
+}
+
+/** True when command `index` sits in a loop that repeats it unchanged: no loop item, no directory change. */
+function inRetryLoop(commands: readonly SimpleCommand[], index: number): boolean {
+  let start = -1;
+  for (let i = index; i >= 0; i--) {
+    if (i < index && commands[i]?.words[0] === 'done') return false;
+    if (LOOP_WORDS.has(commands[i]?.words[0] ?? '')) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return false;
+  const header = commands[start] as SimpleCommand;
+  let end = commands.findIndex((command, i) => i > index && command.words[0] === 'done');
+  if (end === -1) end = commands.length;
+  const body = commands.slice(start, end);
+  if (body.some(changesDirectory)) return false;
+  if (header.words[0] === 'for') {
+    const variable = header.words[1] ?? '';
+    if (!/^[A-Za-z_]\w*$/.test(variable)) return false;
+    const used = new RegExp(`\\$\\{?${variable}\\b`);
+    return !body.slice(1).some((command) => used.test(command.text));
+  }
+  // `while read pkg; do …` walks a list; `while ! npm test; do …` and `until npm test; do …` repeat one command.
+  return !body.some((command) => normalise(command.words)[0] === 'read') && !body.some((command) => /\$\{?[A-Za-z_]/.test(command.text));
+}
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function echoText(command: SimpleCommand | undefined): string | null {
+  if (command === undefined || command.words[0] !== 'echo' || command.redirects.length > 0) return null;
+  return command.words.slice(1).filter((word) => !/^-[neE]+$/.test(word)).join(' ');
+}
+
+/**
+ * The marker a command prints for the runner at `index`. Strict about whose status it is: `$?` only straight
+ * after the runner itself (not after a pipe, where it is the filter's), `${PIPESTATUS[0]}` only straight after
+ * a pipeline the runner heads.
+ */
+function exitMarkerOf(commands: readonly SimpleCommand[], index: number): ExitMarker | null {
+  const self = commands[index];
+  const before = commands[index - 1];
+  if (self === undefined || before?.op === '|' || before?.op === '||') return null;
+  const sole = before === undefined || before.op === ';' || before.op === '';
+  let end = index;
+  while (commands[end]?.op === '|') end++;
+  const piped = end > index;
+  const after = commands[end];
+  if (after === undefined) return null;
+  if (after.op === ';') {
+    const text = echoText(commands[end + 1]);
+    if (text === null) return null;
+    const variable = piped ? '${PIPESTATUS[0]}' : '$?';
+    const parts = text.split(variable);
+    if (parts.length !== 2 || /[$`]/.test(parts.join(''))) return null;
+    const [head = '', tail = ''] = parts;
+    return { type: 'status', line: `^${escapeRegex(head.trim() === '' ? '' : head)}(\\d+)${escapeRegex(tail)}$`, bare: text.trim() === variable, sole };
+  }
+  if (after.op === '&&' && !piped) {
+    const pass = echoText(commands[end + 1]);
+    const fail = echoText(commands[end + 2]);
+    if (commands[end + 1]?.op !== '||' || pass === null || fail === null) return null;
+    const clean = (text: string): boolean => text.trim() !== '' && !/[$`]/.test(text);
+    if (!clean(pass) || !clean(fail) || pass.trim() === fail.trim()) return null;
+    return { type: 'words', pass: pass.trim(), fail: fail.trim(), sole };
+  }
+  return null;
+}
+
+const NAME_FILTERS = new Set(['-k', '-t', '-m', '--testNamePattern', '--grep', '-run', '--run', '--test-name-pattern', '--filter']);
+const NOT_A_PATH = new Set(['run', 'test', 'watch', 'nextest', '.', './...', '--']);
+
+/** A path, a file or a name filter among the arguments: the run covers part of the suite. Test runners only. */
+function isNarrowed(match: Match, words: readonly string[]): boolean {
+  if (!match.kinds.includes('tests') && !match.kindsFromOutput) return false;
+  let args = words.slice(1);
+  if (match.runner === 'script' || match.runner === 'make') {
+    const separator = args.indexOf('--');
+    if (separator === -1) return false;
+    args = args.slice(separator + 1);
+  }
+  if (match.runner === 'node-test') return false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (NAME_FILTERS.has(word) || /^(?:-k|-t|--testNamePattern|--grep|-run|--filter)=?\S/.test(word)) return true;
+    if (word.startsWith('-')) {
+      // An option's value (`--reporter dot`, `-c pytest.ini`) is not a path.
+      if (!word.includes('=') && /^--?[A-Za-z][\w-]*$/.test(word) && /^(?:--reporter|--config|-c|--project|--root|--maxWorkers|-n|-p|-o|--tb|--cov|--timeout|-j|--color|--count|-count|-timeout|--pool)$/.test(word)) i++;
+      continue;
+    }
+    if (ASSIGNMENT.test(word) || NOT_A_PATH.has(word)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** The directory after `cd <target>`: a literal path is followed; a variable, `~`, `-`, `pushd` or `popd` is unknown. */
+function nextDirectory(current: string | null, words: readonly string[]): string | null {
+  const target = words.slice(1).find((word) => word !== '--' && !/^-[LPe@]+$/.test(word));
+  if (words[0] !== 'cd' || target === undefined || !/^[\w./@+-]+$/.test(target) || target === '-') return null;
+  if (target.startsWith('/')) return posix.normalize(target);
+  return current === null ? null : posix.join(current, target);
+}
+
 /** Splits a shell command line into segments and finds runner invocations, exit-status masks and file writes. */
 export function analyzeCommand(command: string): ShapedAnalysis {
   const parsed = parse(String(command ?? ''));
   const invocations: ShapedInvocation[] = [];
+  const found: { index: number; key: string }[] = [];
   const writes: string[] = [];
+  /** Where relative paths land: '' is the command's starting directory, null a place the log does not give. */
+  let directory: string | null = '';
   let pipefail = false;
   parsed.commands.forEach((simple, index) => {
     const words = normalise(simple.words);
     if (words[0] === 'set' && words.some((word) => word === 'pipefail')) pipefail = true;
-    writes.push(...writesOf(simple), ...redirectTargets(simple.redirects));
+    if (DIRECTORY_CHANGES.has(words[0] ?? '')) {
+      directory = nextDirectory(directory, words);
+    } else {
+      for (const path of [...writesOf(simple), ...redirectTargets(simple.redirects)]) {
+        if (path.startsWith('/') || path.startsWith('~') || directory === '') writes.push(path);
+        else if (directory !== null) writes.push(posix.join(directory, path));
+        // After `cd "$SCRATCH"` the log does not say where a relative path lands: not counted as an edit.
+      }
+    }
     const match = matchRunner(words);
     if (match === null) return;
-    invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
+    // Bare flags do not change which suite runs: `ruff check --fix src; ruff check src` checks the same files twice.
+    const key = simple.words.filter((word) => !SHELL_KEYWORDS.has(word) && !/^--?[A-Za-z][\w-]*$/.test(word)).join('\0');
+    found.push({ index, key });
+    invocations.push({
+      ...match,
+      segment: simple.text,
+      ...shapeOf(parsed, index, pipefail),
+      attempts: inRetryLoop(parsed.commands, index) ? Infinity : 1,
+      narrowed: isNarrowed(match, words),
+      exitMarker: exitMarkerOf(parsed.commands, index),
+    });
+  });
+  // The same invocation written twice with no directory change in between is a second attempt, not a second suite.
+  found.forEach(({ key }, at) => {
+    const same = found.filter((other) => other.key === key);
+    if (same.length < 2) return;
+    const from = Math.min(...same.map((other) => other.index));
+    const to = Math.max(...same.map((other) => other.index));
+    if (parsed.commands.slice(from, to + 1).some(changesDirectory)) return;
+    const invocation = invocations[at];
+    if (invocation !== undefined && invocation.attempts === 1) invocation.attempts = same.length;
   });
   for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
   return { invocations, writes: [...new Set(writes)].filter(isResolvable) };

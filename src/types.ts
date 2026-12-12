@@ -29,6 +29,10 @@ export const UNPROVEN_REASONS = [
   'status-masked',
   'ambiguous-exit',
   'no-tests-ran',
+  'narrower-run',
+  'edits-after-failed-run',
+  'working-tree-changed',
+  'unrecognised-later-run',
 ] as const;
 export type UnprovenReason = (typeof UNPROVEN_REASONS)[number];
 

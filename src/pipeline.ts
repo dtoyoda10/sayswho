@@ -4,9 +4,16 @@ import { isRunnerCommand } from './evidence/command.js';
 import type { Harness, SessionReport } from './types.js';
 import { judgeSession } from './verdict.js';
 
-/** Reads one transcript (dropping the output of non-runner commands) and judges it. */
+/** `scripts/verify.sh`, `./check`, `bash tools/ci.sh`, `just check`: a project-local wrapper whose output may hold a runner's result. */
+const LOCAL_SCRIPT = /^(?:\w+=\S*\s+)*(?:(?:bash|sh|zsh)\s+)?(?:\.\/[\w.@+-]+|[\w.@+-]+(?:\/[\w.@+-]+)+)(?:\s|$)|^just\s/;
+
+function keepOutput(command: string): boolean {
+  return isRunnerCommand(command) || LOCAL_SCRIPT.test(command.trim());
+}
+
+/** Reads one transcript (dropping the output of commands that are neither a runner nor a local script) and judges it. */
 export async function analyzeFile(path: string, harness: Harness): Promise<SessionReport> {
   const session =
-    harness === 'generic' ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput: isRunnerCommand });
+    harness === 'generic' ? await readGenericSession(path) : await readClaudeSession(path, { keepOutput });
   return judgeSession(session);
 }

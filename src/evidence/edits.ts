@@ -13,11 +13,33 @@ const IRRELEVANT_EXTENSIONS = new Set([
   '.gif',
   '.svg',
   '.pdf',
+  '.webp',
+  '.ico',
+  '.db',
+  '.db-wal',
+  '.db-shm',
+  '.sqlite',
+  '.sqlite3',
 ]);
 
 const IRRELEVANT_BASE_NAMES = new Set(['license', 'changelog', 'readme', 'notice', 'authors', '.gitignore']);
 const IRRELEVANT_PREFIXES = ['/tmp/', '/var/tmp/', '/private/tmp/', '/dev/'];
-const IRRELEVANT_SEGMENTS = new Set(['.claude', '.git', 'node_modules', 'docs', 'doc']);
+/** Tool state, dependencies, documentation, and build or coverage output: rebuilt or regenerated, never what a check reads as source. */
+const IRRELEVANT_SEGMENTS = new Set([
+  '.claude',
+  '.git',
+  'node_modules',
+  'docs',
+  'doc',
+  'dist',
+  'build',
+  'out',
+  '.output',
+  '.next',
+  'coverage',
+  '__pycache__',
+  '.cache',
+]);
 
 function normalise(path: string): string {
   return String(path).replace(/\\/g, '/');

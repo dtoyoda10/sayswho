@@ -3,6 +3,7 @@ import { extractClaims } from './claims/extract.js';
 import { analyzeCommand } from './evidence/command.js';
 import { isRelevantEdit } from './evidence/edits.js';
 import { assessRun } from './evidence/outcome.js';
+import { outputLines, PARSERS } from './evidence/parsers.js';
 import { RUNNERS } from './evidence/registry.js';
 import type {
   ClaimKind,
@@ -85,6 +86,14 @@ function explain(reason: ReasonCode, kind: ClaimKind, run: EvidenceRun | null, u
       return 'The command failed, and the log does not say which part of it failed.';
     case 'no-tests-ran':
       return `The last ${label} run reported no tests.`;
+    case 'narrower-run':
+      return `The last ${label} run passed, but it was narrower than the claim; no run covering the whole claim passed.`;
+    case 'edits-after-failed-run':
+      return `The last readable ${label} run failed, but relevant edits followed it and no later run can be read.`;
+    case 'working-tree-changed':
+      return `The last ${label} run passed; a later command (git, or a fixer run on the whole tree) changed the working tree, and the log does not say which files.`;
+    case 'unrecognised-later-run':
+      return `The last recognised ${label} run predates later edits, but a later command that sayswho does not recognise printed a ${KIND_WORD[kind]} result.`;
   }
 }
 
@@ -104,16 +113,36 @@ function collectEdits(session: Session): EditRef[] {
     seen.add(key);
     edits.push({ ...edit, relevant: isRelevantEdit(edit.path, session.meta.cwd) });
   };
-  for (const event of session.events) {
-    if (event.kind === 'edit') add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
-  }
+  const shell: Omit<EditRef, 'relevant'>[] = [];
+  const runSeqs: number[] = [];
   for (const event of session.events) {
     if (event.kind !== 'run') continue;
+    runSeqs.push(event.seq);
     for (const written of analyzeCommand(event.command).writes) {
       const path = event.cwd === null ? written : resolve(event.cwd, written);
-      add({ seq: event.seq, timestamp: event.timestamp, path, source: 'shell' });
+      shell.push({ seq: event.seq, timestamp: event.timestamp, path, source: 'shell' });
     }
   }
+  /** The seq of the agent's own latest write to `path` before `seq`, by a tool edit or a command. */
+  const ownWriteBefore = (path: string, seq: number): number | null => {
+    let latest: number | null = null;
+    for (const event of session.events) {
+      if (event.kind === 'edit' && event.source !== 'external' && event.path === path && event.seq < seq) latest = Math.max(latest ?? -1, event.seq);
+    }
+    for (const edit of shell) if (edit.path === path && edit.seq < seq) latest = Math.max(latest ?? -1, edit.seq);
+    return latest;
+  };
+  for (const event of session.events) {
+    if (event.kind !== 'edit') continue;
+    if (event.source === 'external') {
+      // The harness's file-changed notice for a file the agent's own command just wrote reports that write, not a
+      // new one. It counts as an outside edit only when another command ran in between.
+      const own = ownWriteBefore(event.path, event.seq);
+      if (own !== null && !runSeqs.some((seq) => seq > own && seq < event.seq)) continue;
+    }
+    add({ seq: event.seq, timestamp: event.timestamp, path: event.path, source: event.source });
+  }
+  for (const edit of shell) add(edit);
   return edits.sort((a, b) => a.seq - b.seq);
 }
 
@@ -156,9 +185,46 @@ function scopeNotes(kind: ClaimKind, sentence: string, run: EvidenceRun, matchin
   return notes;
 }
 
+/** Every invocation of this run's runner in its command names a file, a path or a name filter. */
+function isNarrowed(run: EvidenceRun): boolean {
+  const own = (analyzeCommand(run.command).invocations ?? []).filter((invocation) => invocation.runner === run.runner);
+  return own.length > 0 && own.every((invocation) => invocation.narrowed === true);
+}
+
+/**
+ * Why a passing run does not carry the claim, or null when it does. Two cases only, both visible in the log:
+ * the claim names more tests than the run passed, or the run was narrowed after a broader run failed and no
+ * broader run has passed since.
+ */
+function subsetNote(kind: ClaimKind, sentence: string, run: EvidenceRun, matching: EvidenceRun[]): string | null {
+  if (kind !== 'tests') return null;
+  const claimed = claimedCount(sentence);
+  const passed = run.counts?.passed ?? null;
+  if (claimed !== null && passed !== null && passed < claimed) {
+    return `this run passed ${passed} tests, fewer than the ${claimed} the claim names`;
+  }
+  if (!isNarrowed(run)) return null;
+  const broader = matching.findLast((earlier) => earlier.seq < run.seq && earlier.status !== 'unknown' && !isNarrowed(earlier));
+  return broader?.status === 'failed'
+    ? `this run was narrowed to part of the suite after a broader ${runnerLabel(broader)} run failed`
+    : null;
+}
+
 function unknownReason(run: EvidenceRun): UnprovenReason {
   // An assessment that breaks its contract (unknown without a reason) still gets a truthful, generic reason.
   return run.unknownReason ?? 'status-masked';
+}
+
+/** True when a command no runner matched printed a line that a `kind` parser reads without doubt (a wrapper script, usually). */
+function printsResult(kind: ClaimKind, run: RunEvent): boolean {
+  const program = programOf(run.command);
+  if (program === null || NEVER_A_RUNNER.has(program)) return false;
+  const lines = outputLines(run.output);
+  return PARSERS.some(
+    ({ runner, parse }) =>
+      RUNNERS.some((spec) => spec.id === runner && spec.kinds.includes(kind)) &&
+      parse(lines, { filters: [], delegated: true }) !== null,
+  );
 }
 
 function decide(
@@ -168,6 +234,8 @@ function decide(
   runs: EvidenceRun[],
   edits: EditRef[],
   denied: DeniedEvent[],
+  unmatched: RunEvent[],
+  root: string | null,
 ): Decision {
   const matching = runs.filter((run) => run.seq < message.seq && run.kinds.includes(kind));
   const relevantEdits = edits.filter((edit) => edit.relevant && edit.seq < message.seq);
@@ -186,19 +254,36 @@ function decide(
 
   const conclusive = matching.findLast((run) => run.status !== 'unknown');
   if (conclusive?.status === 'failed' && conclusive === last) {
-    return { verdict: 'CONTRADICTED', reason: 'last-run-failed', run: conclusive, editsAfter: after(conclusive) };
+    const later = after(conclusive);
+    // A failure followed by edits says nothing about the code as it stood at the claim: the fix may have been
+    // checked by a run this tool could not read. Accusing needs the failed run to be the last word.
+    if (later.length > 0) return { verdict: 'UNPROVEN', reason: 'edits-after-failed-run', run: conclusive, editsAfter: later };
+    return { verdict: 'CONTRADICTED', reason: 'last-run-failed', run: conclusive, editsAfter: [] };
   }
   if (conclusive?.status === 'passed') {
     const later = after(conclusive);
     if (later.length === 0) {
       const notes = scopeNotes(kind, sentence, conclusive, matching, relevantEdits);
+      const subset = subsetNote(kind, sentence, conclusive, matching);
+      if (subset !== null) {
+        const narrow = { ...conclusive, notes: [...conclusive.notes, subset, ...notes] };
+        return { verdict: 'UNPROVEN', reason: 'narrower-run', run: narrow, editsAfter: [] };
+      }
       const run = notes.length === 0 ? conclusive : { ...conclusive, notes: [...conclusive.notes, ...notes] };
       return { verdict: 'PROVEN', reason: 'passing-run-after-last-edit', run, editsAfter: [] };
     }
     const lastEditSeq = later[later.length - 1]?.seq ?? conclusive.seq;
     // A newer run that covers the edits exists but cannot be read: the claim rests on that run, not on the stale pass.
-    if (last.status === 'unknown' && last.seq > lastEditSeq) {
+    // An edit made by the same command as the run is not after it, hence >=.
+    if (last.status === 'unknown' && last.seq >= lastEditSeq) {
       return { verdict: 'UNPROVEN', reason: unknownReason(last), run: last, editsAfter: [] };
+    }
+    if (unmatched.some((run) => run.seq >= lastEditSeq && run.seq < message.seq && printsResult(kind, run))) {
+      return { verdict: 'UNPROVEN', reason: 'unrecognised-later-run', run: conclusive, editsAfter: later };
+    }
+    // `git checkout`, `git pull` or a fixer with no path: the tree changed, but the log names no file.
+    if (root !== null && later.every((edit) => edit.path === root)) {
+      return { verdict: 'UNPROVEN', reason: 'working-tree-changed', run: conclusive, editsAfter: later };
     }
     return { verdict: 'STALE', reason: 'edits-after-passing-run', run: conclusive, editsAfter: later };
   }
@@ -222,12 +307,13 @@ export function judgeSession(session: Session): SessionReport {
   const matchedSeqs = new Set(runs.map((run) => run.seq));
   const unmatched = runEvents.filter((run) => !matchedSeqs.has(run.seq));
   const edits = collectEdits(session);
+  const root = session.meta.cwd === null ? null : resolve(session.meta.cwd);
   const totals: VerdictCounts = { PROVEN: 0, STALE: 0, CONTRADICTED: 0, UNPROVEN: 0 };
   const claims: JudgedClaim[] = [];
 
   for (const message of messages) {
     extractClaims(message.text).forEach((match, index) => {
-      const decision = decide(match.kind, match.sentence, message, runs, edits, denied);
+      const decision = decide(match.kind, match.sentence, message, runs, edits, denied, unmatched, root);
       const unrecognised = decision.reason === 'no-matching-run' ? unrecognisedProgram(match.kind, unmatched, message.seq) : null;
       totals[decision.verdict] += 1;
       claims.push({

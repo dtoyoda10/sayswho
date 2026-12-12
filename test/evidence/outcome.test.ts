@@ -288,3 +288,86 @@ describe('a silent run behind tail or head', () => {
     expect(only(run(command, { output }))).toMatchObject({ status: 'unknown', unknownReason: 'output-truncated' });
   });
 });
+
+describe('a command that retries the same runner', () => {
+  const FAIL = ' Test Files  1 failed (1)\n      Tests  1 failed | 2 passed (3)\n';
+  const PASS = ' Test Files  1 passed (1)\n      Tests  3 passed (3)\n';
+  const NOTE = 'an earlier attempt in the same command failed; judged by the last attempt';
+
+  it.each(['npx vitest run || npx vitest run', 'npx vitest run; npx vitest run', 'for i in 1 2 3; do npx vitest run && break; done'])(
+    'is judged by its last attempt when an earlier one failed: %s',
+    (command) => {
+      const assessments = assessRun(run(command, { output: `${FAIL}\n${PASS}` }));
+      for (const assessment of assessments) {
+        expect(assessment).toMatchObject({ status: 'passed', summary: 'Tests  3 passed (3)', counts: { passed: 3, failed: 0 } });
+        expect(assessment.notes).toContain(NOTE);
+      }
+      expect(assessments.length).toBeGreaterThan(0);
+    },
+  );
+
+  it('stays failed when the last attempt is the failing one', () => {
+    const [first] = assessRun(run('npx vitest run || npx vitest run', failing(1, `${PASS}\n${FAIL}`)));
+    expect(first).toMatchObject({ status: 'failed', summary: 'Tests  1 failed | 2 passed (3)' });
+    expect(first?.notes).not.toContain(NOTE);
+  });
+
+  it('proves nothing when there are more result blocks than attempts and one failed', () => {
+    const [first] = assessRun(run('npm test || npm test', { output: `${FAIL}\n${PASS}\n${PASS}` }));
+    expect(first).toMatchObject({ status: 'unknown', unknownReason: 'ambiguous-exit' });
+  });
+
+  it('proves nothing for a tool that prints no pass line (tsc)', () => {
+    const output = "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'.\nFound 1 error in src/a.ts:1\n";
+    const [first] = assessRun(run('npx tsc --noEmit || npx tsc --noEmit', { output }));
+    expect(first).toMatchObject({ status: 'unknown', unknownReason: 'ambiguous-exit' });
+  });
+
+  it.each([
+    'cd packages/a && npx vitest run; cd ../b && npx vitest run',
+    'for pkg in a b; do (cd $pkg && npx vitest run); done',
+    'npx vitest run test/a.test.ts; npx vitest run test/b.test.ts',
+    'npm test --workspaces',
+  ])('different suites in one command: a failing one still fails the run: %s', (command) => {
+    for (const assessment of assessRun(run(command, { output: `${FAIL}\n${PASS}` }))) {
+      expect(assessment).toMatchObject({ status: 'failed', counts: { passed: 5, failed: 1 } });
+    }
+  });
+});
+
+describe('a command that prints the exit status itself', () => {
+  it.each([
+    ['npx tsc --noEmit; echo $?', '0\n'],
+    ['npx tsc --noEmit; echo "exit: $?"', 'exit: 0\n'],
+    ['npx eslint . 2>&1 | tail -3; echo "exit=${PIPESTATUS[0]}"', 'exit=0\n'],
+    ['npx tsc --noEmit && echo OK || echo FAIL', 'OK\n'],
+    ['cd app && npx tsc --noEmit; echo "exit: $?"', 'exit: 0\n'],
+  ])('reads a printed 0 as a pass: %s', (command, output) => {
+    expect(only(run(command, { output }))).toMatchObject({ status: 'passed', basis: 'exit-code' });
+  });
+
+  it.each([
+    ['npx eslint .; echo "exit: $?"', 'exit: 1\n'],
+    ['npx eslint . && echo OK || echo FAIL', 'FAIL\n'],
+  ])('reads a printed non-zero status as a failure: %s', (command, output) => {
+    expect(only(run(command, { output }))).toMatchObject({ status: 'failed', basis: 'exit-code' });
+  });
+
+  it.each([
+    // `$?` after a pipe is the filter's status, not the runner's.
+    ['npx eslint . | tail -3; echo "exit: $?"', 'exit: 0\n', 'status-masked'],
+    // The status covers `cd` too: a non-zero one does not say the runner failed.
+    ['cd app && npx eslint .; echo "exit: $?"', 'exit: 1\n', 'ambiguous-exit'],
+    // The marker is not in the output.
+    ['npx eslint .; echo "exit: $?"', '', 'status-masked'],
+    // Another command sits between the runner and the echo.
+    ['npx eslint .; ls; echo $?', '0\n', 'status-masked'],
+  ])('does not take a marker that is not the runner own status: %s', (command, output, reason) => {
+    expect(only(run(command, { output }))).toMatchObject({ status: 'unknown', unknownReason: reason });
+  });
+
+  it('a passing summary with a printed non-zero status is ambiguous, not a pass', () => {
+    const output = ' Test Files  1 passed (1)\n      Tests  3 passed (3)\nexit: 1\n';
+    expect(only(run('npx vitest run; echo "exit: $?"', { output }))).toMatchObject({ status: 'unknown', unknownReason: 'ambiguous-exit' });
+  });
+});

@@ -148,7 +148,7 @@ describe('one command that prints several summaries', () => {
     ['ruff', 'Found 1 error.\nAll checks passed!\n', 'Found 1 error.', null],
     ['mypy', 'Found 1 error in 1 file (checked 2 source files)\nSuccess: no issues found in 2 source files\n', 'Found 1 error in 1 file (checked 2 source files)', null],
   ] as const)('%s fails when any summary reports a failure', (runner, output, summary, counts) => {
-    expect(parse(runner, output)).toEqual({ status: 'failed', basis: 'summary', summary, counts });
+    expect(parse(runner, output)).toMatchObject({ status: 'failed', basis: 'summary', summary, counts });
   });
 
   it('adds the counts of passing summaries', () => {

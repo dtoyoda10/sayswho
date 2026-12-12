@@ -38,6 +38,10 @@ const REASON_PHRASES: Record<UnprovenReason, string> = {
   'status-masked': 'exit status hidden (pipe, ||, ;) and no summary in the output',
   'ambiguous-exit': 'the command failed and the log does not say which part of it failed',
   'no-tests-ran': 'the run reported no tests',
+  'narrower-run': 'the passing run covered less than the claim',
+  'edits-after-failed-run': 'the last run failed, edits followed, and no later run can be read',
+  'working-tree-changed': 'git or a fixer changed the working tree after the passing run',
+  'unrecognised-later-run': 'a later command sayswho does not know printed a result',
 };
 
 const MASK_WORDS: Record<MaskReason, string> = {

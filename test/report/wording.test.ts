@@ -44,9 +44,9 @@ test.each(documents)('no accusing word in any format: %s', (_name, source) => {
   }
 });
 
-test('the card with every reason names all nine', () => {
+test('the card with every reason names every one', () => {
   const output = renderTerminal(everyReason(), { color: false, width: 120 });
   const rows = output.slice(output.indexOf('Why UNPROVEN'), output.indexOf('Sessions with claims')).trim().split('\n');
   expect(rows).toHaveLength(1 + UNPROVEN_REASONS.length);
-  expect(rows[1]).toBe('  9  the run reported no tests');
+  expect(rows[1]).toBe('  13  a later command sayswho does not know printed a result');
 });
