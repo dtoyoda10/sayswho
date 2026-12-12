@@ -383,7 +383,42 @@ const PACKAGE_MANAGER_BUILTINS = new Set([
   'up',
 ]);
 const PACKAGE_MANAGER_VALUE_OPTIONS = new Set(['--prefix', '-C', '--dir', '--cwd', '--filter', '-F', '-w', '--workspace']);
-const TSC_NON_CHECKS = new Set(['--version', '-v', '--init', '--help', '-h', '--showConfig']);
+/** Options that make any of these programs print something and exit without checking anything. */
+const NON_CHECKS = new Set(['--version', '-V', '--help', '-h']);
+const TSC_NON_CHECKS = new Set(['-v', '--init', '--showConfig']);
+const PYTEST_NON_CHECKS = new Set(['--collect-only', '--co', '--fixtures', '--markers', '--setup-plan']);
+const JEST_NON_CHECKS = new Set(['--listTests', '--showConfig']);
+const ESLINT_NON_CHECKS = new Set(['-v', '--print-config', '--init', '--env-info']);
+const RUFF_NON_CHECKS = new Set(['--show-settings', '--show-files']);
+/** Node options that take their value as the next word, so that word is not the script. */
+const NODE_VALUE_OPTIONS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '-C',
+  '--conditions',
+  '--env-file',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-concurrency',
+  '--test-shard',
+  '--test-timeout',
+]);
+
+/** `--test` is node's own option only before the script: `node gen.js --test` passes it to the script. */
+function isNodeTestRun(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    if (word === '--test') return true;
+    if (NODE_VALUE_OPTIONS.has(word)) i++;
+    else if (!word.startsWith('-')) return false;
+  }
+  return false;
+}
 
 interface Match {
   runner: RunnerId;
@@ -434,30 +469,34 @@ function matchRunner(words: string[]): Match | null {
   const [program, ...args] = words;
   if (program === undefined) return null;
   const sub = args[0] === undefined || !args[0].startsWith('+') ? args[0] : args[1];
+  const has = (options: ReadonlySet<string>): boolean => args.some((arg) => options.has(arg));
+  if (has(NON_CHECKS)) return null;
   switch (program) {
     case 'vitest':
-      return sub === 'bench' || sub === 'init' ? null : fixed('vitest');
+      return sub === 'bench' || sub === 'init' || sub === 'list' ? null : fixed('vitest');
     case 'jest':
-      return fixed('jest');
+      return has(JEST_NON_CHECKS) ? null : fixed('jest');
     case 'node':
-      return args.includes('--test') ? fixed('node-test') : null;
+      return isNodeTestRun(args) ? fixed('node-test') : null;
     case 'pytest':
     case 'py.test':
-      return fixed('pytest');
+      return has(PYTEST_NON_CHECKS) ? null : fixed('pytest');
     case 'unittest':
       return fixed('unittest');
     case 'go':
-      if (sub === 'test') return fixed('go-test');
+      // `-c` only compiles the test binary and `-list` only names the tests.
+      if (sub === 'test') return args.some((arg) => arg === '-c' || /^--?list(=|$)/.test(arg)) ? null : fixed('go-test');
       if (sub === 'vet') return fixed('go-lint');
       return sub === 'build' ? fixed('go-build') : null;
     case 'golangci-lint':
       return sub === 'run' ? fixed('go-lint') : null;
     case 'cargo':
-      if (sub === 'test' || sub === 'nextest') return fixed('cargo-test');
+      if (sub === 'nextest' && !args.includes('run')) return null;
+      if (sub === 'test' || sub === 'nextest') return args.includes('--no-run') ? null : fixed('cargo-test');
       return sub === 'build' || sub === 'check' ? fixed('cargo-build') : null;
     case 'tsc':
     case 'vue-tsc': {
-      if (args.some((arg) => TSC_NON_CHECKS.has(arg))) return null;
+      if (has(TSC_NON_CHECKS)) return null;
       const kinds: ClaimKind[] = args.includes('--noEmit') ? ['typecheck'] : ['typecheck', 'build'];
       return { runner: 'tsc', kinds, kindsFromOutput: false };
     }
@@ -467,8 +506,9 @@ function matchRunner(words: string[]): Match | null {
     case 'basedpyright':
       return fixed('pyright');
     case 'eslint':
-      return fixed('eslint');
+      return has(ESLINT_NON_CHECKS) ? null : fixed('eslint');
     case 'ruff':
+      if (has(RUFF_NON_CHECKS)) return null;
       return sub === 'check' || sub === '.' || (sub === 'format' && args.includes('--check')) ? fixed('ruff') : null;
     case 'biome':
       return sub === 'check' || sub === 'lint' || sub === 'ci' ? fixed('biome') : null;
@@ -526,6 +566,27 @@ interface Shape {
   masks: MaskReason[];
   filters: OutputFilter[];
   outputRedirected: boolean;
+  /** Lines the filters let through at most (`tail -5`: 5); null when a filter may drop lines anywhere. */
+  lineLimit: number | null;
+}
+
+export type ShapedInvocation = RunnerInvocation & Pick<Shape, 'lineLimit'>;
+
+export interface ShapedAnalysis extends CommandAnalysis {
+  invocations: ShapedInvocation[];
+}
+
+/** N of `tail -N`, `tail -n N`, `head -N`, `head -n N` and `--lines=N`; 10 when no count is given; null when unreadable. */
+function lineCount(args: readonly string[]): number | null {
+  let limit = 10;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i] as string;
+    const value = /^-(\d+)$/.exec(word)?.[1] ?? /^(?:-n|--lines=)(\d+)$/.exec(word)?.[1];
+    if (value !== undefined) limit = Number(value);
+    else if ((word === '-n' || word === '--lines') && /^\d+$/.test(args[i + 1] ?? '')) limit = Number(args[++i]);
+    else return null;
+  }
+  return limit;
 }
 
 /** Follows the operators after command `index` (and after every group that contains it). */
@@ -533,6 +594,7 @@ function shapeOf(parsed: Parsed, index: number, pipefail: boolean): Shape {
   const { commands, groups } = parsed;
   const masks = new Set<MaskReason>();
   const filters: OutputFilter[] = [];
+  let lineLimit: number | null = Infinity;
   let outputRedirected = (commands[index]?.redirects ?? []).some(isFile);
 
   // `;` masks a status only when another command follows inside the same group.
@@ -543,7 +605,11 @@ function shapeOf(parsed: Parsed, index: number, pipefail: boolean): Shape {
       if (!pipefail) masks.add('pipe');
       let last = commands[at];
       while (last !== undefined) {
-        filters.push(FILTER_PROGRAMS.get(baseName(normalise(last.words)[0] ?? '')) ?? 'other');
+        const [program = '', ...args] = normalise(last.words);
+        const filter = FILTER_PROGRAMS.get(baseName(program)) ?? 'other';
+        filters.push(filter);
+        const limit = filter === 'tail' || filter === 'head' ? lineCount(args) : null;
+        lineLimit = limit === null || lineLimit === null ? null : Math.min(lineLimit, limit);
         at++;
         if (last.op !== '|') break;
         last = commands[at];
@@ -581,7 +647,7 @@ function shapeOf(parsed: Parsed, index: number, pipefail: boolean): Shape {
     if (group.redirects.some(isFile)) outputRedirected = true;
     follow(group.op, group.end + 1, commands.length - 1);
   }
-  return { masks: [...masks], filters, outputRedirected };
+  return { masks: [...masks], filters, outputRedirected, lineLimit: filters.length > 0 ? lineLimit : null };
 }
 
 function isInPlaceOption(program: string, word: string): boolean {
@@ -609,6 +675,88 @@ function inPlaceTargets(program: string, args: string[]): string[] {
   return scriptGiven ? operands : operands.slice(1);
 }
 
+/** The working directory itself: what a command changed when its text does not name the files. */
+const WORKING_TREE = '.';
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree']);
+const GIT_TREE_COMMANDS = new Set(['merge', 'rebase', 'cherry-pick', 'revert', 'pull', 'mv']);
+const GIT_STASH_READ_ONLY = new Set(['list', 'show', 'drop', 'clear', 'create', 'store']);
+const GIT_APPLY_READ_ONLY = new Set(['--check', '--stat', '--numstat', '--summary', '--cached']);
+const GIT_NEW_BRANCH = new Set(['-b', '-B', '-c', '-C', '--create', '--orphan']);
+/** Deleting these never changes what a check sees: they are rebuilt or reinstalled, not edited. */
+const GENERATED_NAMES = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', 'target', '__pycache__', '.cache']);
+const PACKAGE_CHANGES = new Set(['install', 'i', 'add', 'remove', 'rm', 'uninstall']);
+
+function operands(args: readonly string[]): string[] {
+  return args.filter((word) => word !== '' && !word.startsWith('-'));
+}
+
+/** What a git command changes in the working tree; nothing for commands that only read it or touch the index. */
+function gitWrites(args: readonly string[]): string[] {
+  let at = 0;
+  while (at < args.length && (args[at] as string).startsWith('-')) at += GIT_VALUE_OPTIONS.has(args[at] as string) ? 2 : 1;
+  const sub = args[at] ?? '';
+  const rest = args.slice(at + 1);
+  const has = (options: ReadonlySet<string>): boolean => rest.some((word) => options.has(word));
+  switch (sub) {
+    case 'stash':
+      return GIT_STASH_READ_ONLY.has(rest[0] ?? '') ? [] : [WORKING_TREE];
+    case 'apply':
+      return has(GIT_APPLY_READ_ONLY) ? [] : [WORKING_TREE];
+    case 'reset':
+      return rest.includes('--hard') ? [WORKING_TREE] : [];
+    case 'clean':
+      return rest.includes('--dry-run') || rest.some((word) => /^-[a-zA-Z]*n/.test(word)) ? [] : [WORKING_TREE];
+    case 'rm':
+      return rest.includes('--cached') ? [] : operands(rest);
+    case 'restore':
+      return rest.some((word) => word === '--staged' || word === '-S') &&
+        !rest.some((word) => word === '--worktree' || word === '-W')
+        ? []
+        : [WORKING_TREE];
+    case 'checkout':
+    case 'switch':
+      // Creating a branch keeps every file as it is.
+      return has(GIT_NEW_BRANCH) ? [] : [WORKING_TREE];
+    default:
+      return GIT_TREE_COMMANDS.has(sub) ? [WORKING_TREE] : [];
+  }
+}
+
+/**
+ * What `git`, `mv`, `rm`, `cp`, a fixing linter, a formatter or a package install changes. The harness reports
+ * none of these as edits, yet each can change what the next check would see.
+ */
+function treeWrites(program: string, args: readonly string[]): string[] {
+  const named = operands(args);
+  const namedOrTree = named.length > 0 ? named : [WORKING_TREE];
+  switch (program) {
+    case 'git':
+      return gitWrites(args);
+    case 'mv':
+      return named;
+    case 'rm':
+      return named.filter((path) => !GENERATED_NAMES.has(baseName(path.replace(/\/+$/, ''))));
+    case 'cp':
+      return named.slice(-1);
+    case 'prettier':
+      return args.includes('--write') || args.includes('-w') ? namedOrTree : [];
+    case 'eslint':
+      return args.includes('--fix') ? namedOrTree : [];
+    case 'ruff':
+      if (args[0] === 'format') return args.includes('--check') || args.includes('--diff') ? [] : [WORKING_TREE];
+      return args.includes('--fix') || args.includes('--unsafe-fixes') ? [WORKING_TREE] : [];
+    case 'npm':
+    case 'pnpm':
+    case 'yarn':
+    case 'bun': {
+      const at = skipManagerOptions([...args], 0);
+      return PACKAGE_CHANGES.has(args[at] ?? '') && operands(args.slice(at + 1)).length > 0 ? ['package.json'] : [];
+    }
+    default:
+      return [];
+  }
+}
+
 function writesOf(command: SimpleCommand): string[] {
   const words = normalise(command.words);
   const program = words[0] ?? '';
@@ -616,6 +764,7 @@ function writesOf(command: SimpleCommand): string[] {
   const paths: string[] = [];
   if (program === 'sed' || program === 'perl') paths.push(...inPlaceTargets(program, args));
   if (program === 'tee') paths.push(...args.filter((word) => !word.startsWith('-') && !word.startsWith('>(')));
+  paths.push(...treeWrites(program, args));
   return paths;
 }
 
@@ -632,9 +781,9 @@ function isResolvable(path: string): boolean {
 }
 
 /** Splits a shell command line into segments and finds runner invocations, exit-status masks and file writes. */
-export function analyzeCommand(command: string): CommandAnalysis {
+export function analyzeCommand(command: string): ShapedAnalysis {
   const parsed = parse(String(command ?? ''));
-  const invocations: RunnerInvocation[] = [];
+  const invocations: ShapedInvocation[] = [];
   const writes: string[] = [];
   let pipefail = false;
   parsed.commands.forEach((simple, index) => {

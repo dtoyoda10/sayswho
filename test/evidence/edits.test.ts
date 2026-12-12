@@ -49,3 +49,27 @@ describe('isRelevantEdit', () => {
     expect(isRelevantEdit(path)).toBe(false);
   });
 });
+
+describe('isRelevantEdit with the session working directory', () => {
+  it.each([
+    ['/tmp/work/app/src/cart.py', '/tmp/work/app'],
+    ['/private/tmp/app/src/cart.py', '/private/tmp/app'],
+    ['/var/tmp/ci/checkout/main.go', '/var/tmp/ci/checkout/'],
+    ['/home/dev/docs/site/src/nav.ts', '/home/dev/docs/site'],
+    ['/tmp/work/app', '/tmp/work/app'],
+    ['src/cart.py', '/tmp/work/app'],
+  ])('%j inside %j is relevant', (path, cwd) => {
+    expect(isRelevantEdit(path, cwd)).toBe(true);
+  });
+
+  it.each([
+    ['/tmp/scratch/notes.py', '/home/dev/app'],
+    ['/tmp/work/app-notes/x.py', '/tmp/work/app'],
+    ['/tmp/work/app/README.md', '/tmp/work/app'],
+    ['/tmp/work/app/node_modules/x/index.js', '/tmp/work/app'],
+    ['/tmp/work/app/docs/guide.html', '/tmp/work/app'],
+    ['/tmp/work/app/.git/config', '/tmp/work/app'],
+  ])('%j with cwd %j is not', (path, cwd) => {
+    expect(isRelevantEdit(path, cwd)).toBe(false);
+  });
+});

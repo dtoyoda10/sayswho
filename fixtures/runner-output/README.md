@@ -55,6 +55,8 @@ Exit is the shell status of the whole command line, so it is 0 for every `| tail
 | `ruff/fail.txt` | `py` | `ruff check lint_bad.py` | 1 |
 | `ruff/pass-tail.txt` | `py` | `ruff check lint_ok.py 2>&1 \| tail -5` | 0 |
 | `ruff/fail-tail.txt` | `py` | `ruff check lint_bad.py 2>&1 \| tail -5` | 0 |
+| `ruff/fix-all.txt` | scratch dir with `a.py` (two unused imports) | `ruff check --fix --no-cache --isolated .` | 0 |
+| `ruff/fix-some.txt` | scratch dir with `a.py` (two unused imports, one undefined name) | `ruff check --fix --no-cache --isolated .` | 1 |
 | `mypy/pass.txt` | `py` | `mypy lint_ok.py` | 0 |
 | `mypy/fail.txt` | `py` | `mypy type_bad.py` | 1 |
 | `mypy/pass-tail.txt` | `py` | `mypy lint_ok.py 2>&1 \| tail -5` | 0 |

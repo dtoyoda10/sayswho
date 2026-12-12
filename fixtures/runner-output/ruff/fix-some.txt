@@ -1,0 +1,8 @@
+F821 Undefined name `undefined_name`
+ --> a.py:1:7
+  |
+1 | print(undefined_name)
+  |       ^^^^^^^^^^^^^^
+  |
+
+Found 3 errors (2 fixed, 1 remaining).

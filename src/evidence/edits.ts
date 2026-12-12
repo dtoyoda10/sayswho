@@ -19,11 +19,22 @@ const IRRELEVANT_BASE_NAMES = new Set(['license', 'changelog', 'readme', 'notice
 const IRRELEVANT_PREFIXES = ['/tmp/', '/var/tmp/', '/private/tmp/', '/dev/'];
 const IRRELEVANT_SEGMENTS = new Set(['.claude', '.git', 'node_modules', 'docs', 'doc']);
 
-/** False for documentation, logs and scratch paths: editing them never makes a claim stale. */
-export function isRelevantEdit(path: string): boolean {
-  const normalised = String(path).replace(/\\/g, '/');
-  if (IRRELEVANT_PREFIXES.some((prefix) => normalised.startsWith(prefix))) return false;
-  const segments = normalised.split('/').filter((segment) => segment !== '');
+function normalise(path: string): string {
+  return String(path).replace(/\\/g, '/');
+}
+
+/**
+ * False for documentation, logs and scratch paths: editing them never makes a claim stale.
+ * `cwd` is the session's working directory. A file inside it is judged by its place in the project, so a
+ * project that itself lives under `/tmp`, or below a folder named `docs`, keeps its edits.
+ */
+export function isRelevantEdit(path: string, cwd: string | null = null): boolean {
+  const normalised = normalise(path);
+  const root = cwd === null ? '' : normalise(cwd).replace(/\/+$/, '');
+  const inside = root !== '' && (normalised === root || normalised.startsWith(`${root}/`));
+  const local = inside ? normalised.slice(root.length + 1) : normalised;
+  if (!inside && IRRELEVANT_PREFIXES.some((prefix) => normalised.startsWith(prefix))) return false;
+  const segments = local.split('/').filter((segment) => segment !== '');
   if (segments.some((segment) => IRRELEVANT_SEGMENTS.has(segment))) return false;
   const base = (segments[segments.length - 1] ?? '').toLowerCase();
   if (IRRELEVANT_BASE_NAMES.has(base)) return false;
