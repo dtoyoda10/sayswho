@@ -61,7 +61,7 @@ export type RunnerId = (typeof RUNNER_IDS)[number];
 export type Harness = 'claude-code' | 'generic';
 
 export interface SessionMeta {
-  /** File stem for Claude Code sessions, `session.id` for generic input. */
+  /** The `sessionId` recorded in a Claude Code log (the file stem when none is recorded); `session.id` for generic input. */
   id: string;
   /** Absolute path of the file that was read. */
   path: string;
