@@ -10,12 +10,16 @@ import {
   claimGroups,
   clock,
   dayAndClock,
+  displayWidth,
   editList,
+  fitWidth,
   lackingLabel,
   lackingSessions,
   noClaimsInCard,
   observedLine,
+  padToWidth,
   percent,
+  printableDocument,
   resultText,
   saidLine,
   sessionLine,
@@ -34,7 +38,9 @@ const EXPLANATION_INDENT = ' '.repeat(2 + VERDICT_WIDTH + 2 + KIND_WIDTH + 1);
 const EVIDENCE_INDENT = ' '.repeat(2 + VERDICT_WIDTH + 2);
 const LABEL_WIDTH = 8;
 const MIN_WIDTH = 40;
-const READ_HINT = 'Read one session:  sayswho --session <file>';
+/** A command takes at most this many rows; the middle of a longer one is cut. */
+const RUN_ROWS = 2;
+const READ_HINT = 'Read one session:  sayswho --session <id>';
 const SHARE_HINT = 'Share safely:  sayswho --all --redact';
 
 interface Paint {
@@ -53,28 +59,47 @@ function painter(color: boolean): Paint {
 }
 
 function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+  return displayWidth(text) <= max ? text : `${fitWidth(text, Math.max(0, max - 1))}…`;
 }
 
 /** Text that fits is kept exactly as written; longer text is re-flowed at spaces, splitting only words wider than a line. */
 function wrap(text: string, width: number): string[] {
-  const flat = text.replace(/\s*\n\s*/g, ' ').trim();
-  if (flat.length <= width) return [flat];
+  const flat = text.trim();
+  if (displayWidth(flat) <= width) return [flat];
   const lines: string[] = [];
   let line = '';
   for (let word of flat.split(/\s+/)) {
-    if (line !== '' && line.length + 1 + word.length > width) {
+    if (line !== '' && displayWidth(line) + 1 + displayWidth(word) > width) {
       lines.push(line);
       line = '';
     }
-    while (word.length > width) {
-      lines.push(word.slice(0, width));
-      word = word.slice(width);
+    while (displayWidth(word) > width) {
+      const piece = fitWidth(word, width) || Array.from(word).slice(0, 1).join('');
+      lines.push(piece);
+      word = word.slice(piece.length);
     }
     line = line === '' ? word : `${line} ${word}`;
   }
   if (line !== '') lines.push(line);
   return lines;
+}
+
+/**
+ * A command that fits in RUN_ROWS rows is shown whole. A longer one keeps its first row and its end, where
+ * the runner usually sits after a heredoc or a chain of setup steps; JSON output has all of it.
+ */
+function commandRows(command: string, width: number): string[] {
+  const lines = wrap(command, width);
+  if (lines.length <= RUN_ROWS) return lines;
+  const head = wrap(command, width - 2)[0] ?? '';
+  const characters = Array.from(command.trim());
+  const cut = (hidden: number): string => `(+${hidden} chars) … `;
+  const room = width - cut(characters.length).length;
+  // At the narrowest widths the cut note fills the row and no tail fits.
+  let tail = room > 0 ? characters.slice(-room) : [];
+  while (tail.length > 0 && displayWidth(tail.join('')) > room) tail = tail.slice(1);
+  const end = tail.join('').replace(/^\S*\s+/, '');
+  return [`${head} …`, cut(characters.length - Array.from(head).length - Array.from(end).length) + end];
 }
 
 function claimLines(claim: JudgedClaim, cwd: string | null, width: number, paint: Paint): string[] {
@@ -83,15 +108,16 @@ function claimLines(claim: JudgedClaim, cwd: string | null, width: number, paint
   const verdict = paint.verdict(claim.verdict, claim.verdict.padEnd(VERDICT_WIDTH));
   const lines = [`  ${verdict}  ${claim.kind.padEnd(KIND_WIDTH)} ${first}`.trimEnd(), ...rest.map((line) => EXPLANATION_INDENT + line)];
 
-  const evidence = (label: string, value: string): void => {
-    const [head = '', ...more] = wrap(value, room - LABEL_WIDTH);
-    lines.push(`${EVIDENCE_INDENT}${paint.faint(label.padEnd(LABEL_WIDTH))}${head}`);
-    for (const line of more) lines.push(EVIDENCE_INDENT + ' '.repeat(LABEL_WIDTH) + line);
+  const rows = (label: string, lead: string, [head = '', ...more]: string[]): void => {
+    lines.push(`${EVIDENCE_INDENT}${paint.faint(label.padEnd(LABEL_WIDTH))}${lead}${head}`);
+    for (const line of more) lines.push(EVIDENCE_INDENT + ' '.repeat(LABEL_WIDTH + lead.length) + line);
   };
+  const evidence = (label: string, value: string): void => rows(label, '', wrap(value, room - LABEL_WIDTH));
 
   const { run } = claim;
   if (run !== null) {
-    evidence('run', `${clock(run.timestamp)}  ${run.command}`);
+    const time = `${clock(run.timestamp)}  `;
+    rows('run', time, commandRows(run.command, room - LABEL_WIDTH - time.length));
     const result = resultText(run);
     if (result !== null) evidence('result', result);
     if (claim.editsAfter.length > 0) evidence('edits', editList(claim.editsAfter, cwd));
@@ -154,11 +180,11 @@ function cardBody(card: ReportCard, redacted: boolean, width: number, paint: Pai
   const labels = shown.map((summary) => lackingLabel(summary.totals));
   const titles = shown.map((summary) => sessionTitle(summary.title, redacted));
   const fixed = 2 + 16 + 2 + 8 + 2 + 2 + Math.max(...labels.map((label) => label.length));
-  const titleWidth = Math.max(12, Math.min(Math.max(...titles.map((title) => title.length)), width - fixed));
+  const titleWidth = Math.max(12, Math.min(Math.max(...titles.map(displayWidth)), width - fixed));
   lines.push('', LACKING_HEADING);
   shown.forEach((summary, index) => {
     const when = dayAndClock(summary.startedAt).padEnd(16);
-    const title = truncate(titles[index] ?? '', titleWidth).padEnd(titleWidth);
+    const title = padToWidth(truncate(titles[index] ?? '', titleWidth), titleWidth);
     lines.push(`  ${when}  ${shortId(summary.id).padEnd(8)}  ${title}  ${labels[index] ?? ''}`);
   });
   if (lacking.length > shown.length) lines.push(`  +${lacking.length - shown.length} more`);
@@ -176,7 +202,8 @@ function reportCard(card: ReportCard, redacted: boolean, width: number, paint: P
 }
 
 /** The ledger for each session in ledger mode, then the report card when one is present. Ends with a newline. */
-export function renderTerminal(document: OutputDocument, options: RenderOptions): string {
+export function renderTerminal(source: OutputDocument, options: RenderOptions): string {
+  const document = printableDocument(source);
   const paint = painter(options.color);
   const width = Math.max(MIN_WIDTH, Math.floor(options.width) || 80);
   const blocks: string[] = [];

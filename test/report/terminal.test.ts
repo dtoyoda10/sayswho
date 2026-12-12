@@ -72,14 +72,14 @@ describe('ledger', () => {
 
       Why UNPROVEN
         2  exit status hidden (pipe, ||, ;) and no summary in the output
-        1  no matching command ran before the claim
+        1  no recognised command ran before the claim
 
       Sessions with claims that lack a passing run (newest first)
         2026-12-12 09:40  d4a1b2c3  Tighten types in cart module  2 unproven
         2026-12-12 09:30  c3d4e5f6  Add discount codes            1 contradicted
         2026-12-12 09:14  b2c3d4e5  Round totals to cents         1 stale, 1 unproven
 
-      Read one session:  sayswho --session <file>     Share safely:  sayswho --all --redact
+      Read one session:  sayswho --session <id>     Share safely:  sayswho --all --redact
       Log format observed on Claude Code 2.1.314 to 2.1.341; it is undocumented and may change.
       "
     `);
@@ -185,14 +185,14 @@ describe('report card', () => {
 
       Why UNPROVEN
         2  exit status hidden (pipe, ||, ;) and no summary in the output
-        1  no matching command ran before the claim
+        1  no recognised command ran before the claim
 
       Sessions with claims that lack a passing run (newest first)
         2026-12-12 09:40  d4a1b2c3  Tighten types in cart module  2 unproven
         2026-12-12 09:30  c3d4e5f6  Add discount codes            1 contradicted
         2026-12-12 09:14  b2c3d4e5  Round totals to cents         1 stale, 1 unproven
 
-      Read one session:  sayswho --session <file>     Share safely:  sayswho --all --redact
+      Read one session:  sayswho --session <id>     Share safely:  sayswho --all --redact
       Log format observed on Claude Code 2.1.314 to 2.1.341; it is undocumented and may change.
       "
     `);

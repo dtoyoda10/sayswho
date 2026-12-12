@@ -3,26 +3,38 @@ import { CLAIM_KINDS, VERDICTS } from '../types.js';
 import {
   DISCLAIMER,
   NO_CLAIMS_IN_SESSION,
+  briefCommand,
   cardHeadline,
   clock,
   editsAfterText,
   noClaimsInCard,
   outcomeText,
   percent,
+  printableDocument,
   saidLine,
   shortId,
   totalsLine,
   unprovenRows,
 } from './shared.js';
 
-/** Log text placed in a table cell: one line, with nothing left that Markdown or HTML would interpret. */
+/** A table cell stays readable in a pull request description up to about two lines of command. */
+const COMMAND_LIMIT = 160;
+
+/**
+ * Log text placed in a table cell: one line, with nothing left that Markdown or HTML would interpret. On
+ * GitHub that includes `@name`, which would notify a user, and bare URLs, which would become links.
+ */
 function cell(text: string): string {
   return text
     .replace(/\s+/g, ' ')
     .trim()
+    .replace(/&(?=#?\w+;)/g, '&amp;')
     .replace(/[\\`*_[\]|]/g, (character) => `\\${character}`)
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/@/g, '&#64;')
+    .replace(/:\/\//g, ':&#47;&#47;')
+    .replace(/\bwww\./gi, (prefix) => `${prefix.slice(0, 3)}&#46;`);
 }
 
 /** Log text as a code span inside a table cell. A backtick would close the span, so it becomes a quote. */
@@ -34,7 +46,7 @@ function code(text: string): string {
 function evidence(claim: JudgedClaim): string {
   const { run } = claim;
   if (run === null) return cell(claim.explanation);
-  const where = `${code(run.command)} at ${clock(run.timestamp)}`;
+  const where = `${code(briefCommand(run.command, COMMAND_LIMIT))} at ${clock(run.timestamp)}`;
   const outcome = cell(outcomeText(run));
   const notes = run.notes.map((note) => ` Note: ${cell(note)}.`).join('');
   if (claim.verdict === 'PROVEN') return `Last passing run ${where} (${outcome}); no relevant edit after it.${notes}`;
@@ -81,7 +93,8 @@ function cardBlock(card: ReportCard, version: string): string {
 }
 
 /** A block for a pull request description: the evidence table per session in ledger mode, then the card. */
-export function renderMarkdown(document: OutputDocument): string {
+export function renderMarkdown(source: OutputDocument): string {
+  const document = printableDocument(source);
   const blocks: string[] = [];
   const showLedgers = document.mode === 'ledger' || document.card === null;
   if (showLedgers && document.sessions.length > 0) {
