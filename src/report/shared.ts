@@ -29,14 +29,14 @@ export const VERDICT_PHRASES: Record<Verdict, string> = {
 };
 
 const REASON_PHRASES: Record<UnprovenReason, string> = {
-  'no-matching-run': 'no matching command ran before the claim',
+  'no-matching-run': 'no recognised command ran before the claim',
   'run-denied': 'the command was requested but denied, so it never ran',
   'run-in-background': 'the run went to the background; its result is not in the log',
   'run-did-not-complete': 'the run did not complete',
   'output-redirected': 'output went to a file; nothing to read in the log',
   'output-truncated': 'output cut by a filter (tail, head, grep) before any result line',
   'status-masked': 'exit status hidden (pipe, ||, ;) and no summary in the output',
-  'ambiguous-exit': 'the command failed, but it ran several tools and the log does not say which one',
+  'ambiguous-exit': 'the command failed and the log does not say which part of it failed',
   'no-tests-ran': 'the run reported no tests',
 };
 
@@ -108,6 +108,94 @@ export function documentTotals(document: OutputDocument): VerdictCounts {
     for (const verdict of VERDICTS) totals[verdict] += report.totals[verdict] ?? 0;
   }
   return totals;
+}
+
+const LINE_BREAKS = /\s*[\n\r\u2028\u2029]\s*/g;
+// eslint-disable-next-line no-control-regex
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Log text is untrusted and the agent writes most of it. An escape sequence in a command, a path, a sentence
+ * or a test's output could move the cursor and redraw a verdict, so no control character reaches a report:
+ * line breaks and tabs become a space, C0 controls and DEL their Unicode control picture, C1 and bidi
+ * controls U+FFFD.
+ */
+export function printable(text: string): string {
+  return text
+    .replace(LINE_BREAKS, ' ')
+    .replace(/\t/g, ' ')
+    .replace(CONTROLS, (character) => {
+      const code = character.charCodeAt(0);
+      if (code < 0x20) return String.fromCharCode(0x2400 + code);
+      return code === 0x7f ? '\u2421' : '\ufffd';
+    });
+}
+
+function printableValue(value: unknown): unknown {
+  if (typeof value === 'string') return printable(value);
+  if (Array.isArray(value)) return value.map(printableValue);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, printableValue(item)]));
+  }
+  return value;
+}
+
+/** The document with every string made printable. The text renderers start here; JSON escapes on its own. */
+export function printableDocument(document: OutputDocument): OutputDocument {
+  return printableValue(document) as OutputDocument;
+}
+
+const ZERO_WIDTH = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+const WIDE =
+  /^[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]$/u;
+
+function characterWidth(character: string): number {
+  if (ZERO_WIDTH.test(character)) return 0;
+  return WIDE.test(character) ? 2 : 1;
+}
+
+/** Terminal columns the text takes: East Asian wide and fullwidth characters count two, combining marks none. */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const character of text) width += characterWidth(character);
+  return width;
+}
+
+/** The longest prefix that fits in `columns`. */
+export function fitWidth(text: string, columns: number): string {
+  let width = 0;
+  let prefix = '';
+  for (const character of text) {
+    width += characterWidth(character);
+    if (width > columns) break;
+    prefix += character;
+  }
+  return prefix;
+}
+
+export function padToWidth(text: string, columns: number): string {
+  return text + ' '.repeat(Math.max(0, columns - displayWidth(text)));
+}
+
+export function clip(text: string, max: number): string {
+  const characters = Array.from(text);
+  return characters.length <= max ? text : `${characters.slice(0, Math.max(0, max - 1)).join('')}…`;
+}
+
+/**
+ * A command short enough to read in a report. Real commands run to thousands of characters (heredocs, long
+ * pipelines), so the middle is cut: the runner usually sits at the start or the end. JSON keeps the whole.
+ */
+export function briefCommand(command: string, max: number): string {
+  const characters = Array.from(command.trim());
+  if (characters.length <= max) return characters.join('');
+  const marker = (hidden: number): string => ` … (+${hidden} chars) … `;
+  const keep = Math.max(8, max - marker(characters.length).length);
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  const start = characters.slice(0, head).join('').trimEnd();
+  const end = characters.slice(characters.length - tail).join('').trimStart();
+  return `${start}${marker(characters.length - head - tail)}${end}`;
 }
 
 export function sessionTitle(title: string | null, redacted: boolean): string {

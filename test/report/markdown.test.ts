@@ -38,7 +38,7 @@ test('card golden', () => {
     **Why UNPROVEN**
 
     - 2: exit status hidden (pipe, \\|\\|, ;) and no summary in the output
-    - 1: no matching command ran before the claim
+    - 1: no recognised command ran before the claim
 
     <sub>Evidence status from the session log, not a judgement of the agent. Times are local.</sub>
     "
