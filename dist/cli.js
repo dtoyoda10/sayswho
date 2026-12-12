@@ -1195,6 +1195,19 @@ function shapeOf(parsed, index, pipefail) {
       if (last2.redirects.some(isFile)) outputRedirected = true;
       after = last2.op;
     }
+    while (after === "&&") {
+      const skipped = groups.filter((group) => group.start === at && !(group.start <= index && group.end >= index)).reduce((widest, group) => widest === void 0 || group.end > widest.end ? group : widest, void 0);
+      if (skipped !== void 0) {
+        after = skipped.op;
+        at = skipped.end + 1;
+        continue;
+      }
+      while (commands[at]?.op === "|") at++;
+      const last2 = commands[at];
+      if (last2 === void 0 || at > limit) return;
+      after = last2.op;
+      at++;
+    }
     if (after === "||") masks.add("or-fallback");
     else if (after === "&") masks.add("background");
     else if (after === ";" && at <= limit) masks.add("semicolon");
@@ -1242,6 +1255,9 @@ function writesOf(command) {
 function redirectTargets(redirects) {
   return redirects.filter((r) => isFile(r) && r.target !== "" && r.target !== "/dev/null").map((r) => r.target);
 }
+function isResolvable(path) {
+  return !path.startsWith("$");
+}
 function analyzeCommand(command) {
   const parsed = parse(String(command ?? ""));
   const invocations = [];
@@ -1256,7 +1272,7 @@ function analyzeCommand(command) {
     invocations.push({ ...match, segment: simple.text, ...shapeOf(parsed, index, pipefail) });
   });
   for (const group of parsed.groups) writes.push(...redirectTargets(group.redirects));
-  return { invocations, writes: [...new Set(writes)] };
+  return { invocations, writes: [...new Set(writes)].filter(isResolvable) };
 }
 var RUNNER_HINT = /vitest|jest|node|pytest|py\.test|unittest|\bgo\b|cargo|\bbun\b|tsc|mypy|pyright|eslint|ruff|biome|golangci-lint|vite|npm|yarn|make/;
 function isRunnerCommand(command) {
