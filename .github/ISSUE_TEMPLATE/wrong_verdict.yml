@@ -1,0 +1,76 @@
+name: Wrong verdict
+description: A claim got a verdict that does not match what happened in the session, or a claim was missed or invented.
+title: "verdict: "
+labels: ["verdict"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Redact before you paste.** Session logs contain your prompts, your code and command output.
+        Do not attach a session file. Paste the output of
+
+        ```
+        sayswho --session <file> --redact --format json
+        ```
+
+        and check it once more for anything private. If the claim sentence or the command matters to the
+        report, retype it with names changed.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is off?
+      options:
+        - The verdict (for example STALE where PROVEN was expected)
+        - A sentence was counted as a claim and should not have been
+        - A sentence that is a claim was not found
+        - A command was not recognised as a test, build, lint or typecheck run
+        - A command's result was misread
+    validations:
+      required: true
+  - type: input
+    id: got
+    attributes:
+      label: Verdict and reason sayswho gave
+      placeholder: "UNPROVEN, status-masked"
+    validations:
+      required: true
+  - type: input
+    id: expected
+    attributes:
+      label: Verdict you expected
+      placeholder: "PROVEN"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened in the session
+      description: The claim sentence, the command that ran, its result line and any edits after it. Change project names and paths.
+      placeholder: |
+        Claim: "All tests pass."
+        Command: npm test 2>&1 | tail -5
+        Last lines of output: Tests  12 passed (12)
+        Edits after the run: none
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Redacted report
+      description: Output of `sayswho --session <file> --redact --format json`.
+      render: json
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`sayswho --version`, `claude --version`, `node --version`"
+      placeholder: "sayswho 0.1.0, Claude Code 2.1.341, Node 24.1.0"
+    validations:
+      required: true
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction check
+      options:
+        - label: I have not attached a session log, and I checked that nothing above contains private code, paths, prompts or secrets.
+          required: true
