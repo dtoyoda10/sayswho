@@ -19,6 +19,26 @@ export declare function totalsLine(totals: VerdictCounts): string;
 export declare function percent(count: number, total: number): number;
 /** Totals for the page header: the card's when there is one, otherwise the sum over the sessions shown. */
 export declare function documentTotals(document: OutputDocument): VerdictCounts;
+/**
+ * Log text is untrusted and the agent writes most of it. An escape sequence in a command, a path, a sentence
+ * or a test's output could move the cursor and redraw a verdict, so no control character reaches a report:
+ * line breaks and tabs become a space, C0 controls and DEL their Unicode control picture, C1 and bidi
+ * controls U+FFFD.
+ */
+export declare function printable(text: string): string;
+/** The document with every string made printable. The text renderers start here; JSON escapes on its own. */
+export declare function printableDocument(document: OutputDocument): OutputDocument;
+/** Terminal columns the text takes: East Asian wide and fullwidth characters count two, combining marks none. */
+export declare function displayWidth(text: string): number;
+/** The longest prefix that fits in `columns`. */
+export declare function fitWidth(text: string, columns: number): string;
+export declare function padToWidth(text: string, columns: number): string;
+export declare function clip(text: string, max: number): string;
+/**
+ * A command short enough to read in a report. Real commands run to thousands of characters (heredocs, long
+ * pipelines), so the middle is cut: the runner usually sits at the start or the end. JSON keeps the whole.
+ */
+export declare function briefCommand(command: string, max: number): string;
 export declare function sessionTitle(title: string | null, redacted: boolean): string;
 export declare function harnessLabel(session: SessionMeta): string;
 export declare function sessionLine(session: SessionMeta): string;

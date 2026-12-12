@@ -157,7 +157,7 @@ export interface RunnerInvocation {
 }
 export interface CommandAnalysis {
     invocations: RunnerInvocation[];
-    /** Paths the command text writes to (`sed -i`, `>`, `>>`, `tee`), as written. */
+    /** Paths the command text changes (`sed -i`, `>`, `tee`, `mv`, `rm`, `git checkout`, formatters with a fix flag), as written; `.` when it names no file. */
     writes: string[];
 }
 export type RunStatus = 'passed' | 'failed' | 'unknown';
