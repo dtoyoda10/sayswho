@@ -1,0 +1,32 @@
+{
+  "sayswho": 1,
+  "session": {
+    "id": "run-42",
+    "cwd": "/home/dev/acme-api",
+    "title": "Round totals"
+  },
+  "events": [
+    {
+      "type": "prompt",
+      "timestamp": "2026-12-12T09:14:02Z"
+    },
+    {
+      "type": "edit",
+      "timestamp": "2026-12-12T09:15:00Z",
+      "path": "src/price.ts"
+    },
+    {
+      "type": "run",
+      "timestamp": "2026-12-12T09:16:00Z",
+      "command": "npm test",
+      "output": "\n RUN  v5.1.2 /home/dev/acme-api\n\n\n Test Files  2 passed (2)\n      Tests  12 passed (12)\n   Start at  09:04:21\n   Duration  412ms (transform 58%, import 24%, worker 9%, tests 9%)",
+      "exitCode": 0
+    },
+    {
+      "type": "message",
+      "timestamp": "2026-12-12T09:17:00Z",
+      "text": "All tests pass.",
+      "final": true
+    }
+  ]
+}
