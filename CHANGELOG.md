@@ -29,12 +29,23 @@ First release.
   and privacy.
 - A library entry point (`import { analyzeFile, extractClaims } from 'sayswho'`) with TypeScript types.
 
+- Verdict rules hardened after a hand audit against real sessions, each with a synthetic reproduction in
+  `fixtures/audit/`: a retry of the same runner inside one command is judged by its last result; a printed exit
+  status (`; echo $?`, `${PIPESTATUS[0]}`, `&& echo OK || echo FAIL`) is read; a failed run that edits followed
+  is `UNPROVEN` (`edits-after-failed-run`), not `CONTRADICTED`; a pass narrower than the claim is `UNPROVEN`
+  (`narrower-run`); a whole-tree change by git (`working-tree-changed`) or a result printed by an unrecognised
+  wrapper script (`unrecognised-later-run`) gives `UNPROVEN`, not `STALE`; build output, data files, paths after
+  `cd` to another directory and the harness's notice for the agent's own write no longer count as edits;
+  `python -B -m ...` is recognised.
+- Claim patterns for label lines ("Tests: 12 passed") and "No TypeScript errors" / "tsc reports no errors".
+
 ### Known limits
 
 - Claude Code is the only harness read natively. Its log format is undocumented and was observed on versions
   2.1.314 to 2.1.341.
 - Subagent transcripts, background-task results and output saved outside the session file are not read.
-- Evidence is session-wide, and a passing run of a subset counts as a pass.
+- Evidence is session-wide, and a passing run of a subset usually counts as a pass.
+- Wrapper scripts and framework build CLIs (`next build`, `wxt build`) are not recognised as runs.
 - Not published to npm yet: install with `npx github:dtoyoda10/sayswho` or `npm install -g github:dtoyoda10/sayswho`.
 
 [Unreleased]: https://github.com/dtoyoda10/sayswho/compare/v0.1.0...HEAD

@@ -256,14 +256,23 @@ The exact rules are in [docs/claims.md](docs/claims.md) and [docs/verdicts.md](d
   saved to a separate file are not seen. Claims that rest on them come out `UNPROVEN`.
 - **Evidence is session-wide.** In a monorepo a passing run in one package supports a claim about another, and
   an edit in one package makes a claim about another stale.
-- **A passing run of a subset counts.** `pytest tests/test_cart.py` passing supports "all tests pass". There is
-  no partial verdict; when the claim names a count the run does not show, the run carries a note.
+- **A passing run of a subset usually counts.** `pytest tests/test_cart.py` passing supports "all tests pass",
+  unless the claim names more tests than the run passed or a broader run failed before it; then the claim is
+  `UNPROVEN`.
+- **Wrapper scripts and some build CLIs are not read as runs.** A run through `scripts/verify.sh`, or
+  `npx next build`, leaves the claim `UNPROVEN`.
 - **Relevance is by path only.** sayswho does not know which files a test covers.
 - **`UNPROVEN` is common and often benign.** It usually means the summary line fell outside a `| tail -5`.
 - **English only.** Claims in other languages are not found.
 - **Some claims are missed.** The patterns are narrow by design; the misses on the corpus are listed at the
   bottom of [docs/claim-accuracy.md](docs/claim-accuracy.md).
 - **Linux and macOS.** The CI workflow runs the tool on both. Session discovery on Windows is untested.
+
+Before release the verdicts were audited by hand against real sessions: 151 sessions, 201 claims, 50 verdicts
+sampled. Before the fixes, 2 of 2 sampled `CONTRADICTED` and 9 of 15 sampled `STALE` verdicts were wrong (3
+more unclear), as were 3 of 18 `PROVEN` (found by a targeted count check, not a random sample) and 3 of 15
+`UNPROVEN`. Each error pattern was reproduced as a synthetic session under `fixtures/audit/` and either fixed or
+turned into `UNPROVEN` with a reason; the remaining verdicts were not audited one by one, so expect some errors.
 
 ## Output formats
 
